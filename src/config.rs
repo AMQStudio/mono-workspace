@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use monoagens_body_kit::load_state_dir_from_env;
 use serde::{Deserialize, Serialize};
 
+use crate::pdf_config::PdfReaderConfig;
+
 /// Environment variable pointing to the plugin's self-managed TOML config file.
 pub const ENV_PLUGIN_CONFIG: &str = "MONOAGENS_PLUGIN_CONFIG";
 
@@ -50,7 +52,7 @@ pub fn default_role_quotas() -> BTreeMap<String, u64> {
 }
 
 /// Self-managed configuration loaded from `workspace.toml` (`MONOAGENS_PLUGIN_CONFIG`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkspaceConfig {
     pub version: u32,
@@ -61,6 +63,10 @@ pub struct WorkspaceConfig {
     pub default_quota_bytes: u64,
     pub role_quotas: BTreeMap<String, u64>,
     pub run_enabled: bool,
+    /// Enables the merged PDF capabilities (`pdf.*`) alongside `workspace.*`.
+    pub pdf_enabled: bool,
+    /// PDF RAG settings from the `[pdf]` section of `workspace.toml`.
+    pub pdf: PdfReaderConfig,
 }
 
 impl Default for WorkspaceConfig {
@@ -74,6 +80,8 @@ impl Default for WorkspaceConfig {
             default_quota_bytes: DEFAULT_QUOTA_BYTES,
             role_quotas: default_role_quotas(),
             run_enabled: true,
+            pdf_enabled: true,
+            pdf: PdfReaderConfig::default(),
         }
     }
 }
@@ -151,6 +159,12 @@ impl WorkspaceConfig {
         if cfg.max_output_bytes == 0 {
             cfg.max_output_bytes = DEFAULT_MAX_OUTPUT_BYTES;
         }
+        cfg.pdf.validate().map_err(|e| format!("invalid [pdf] section: {e}"))?;
+        cfg.pdf.embed_endpoint = cfg
+            .pdf
+            .embed_endpoint
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         Ok(cfg)
     }
 
@@ -181,9 +195,23 @@ impl WorkspaceConfig {
              default_quota_bytes = {}\n\n\
              # Enable or disable workspace.run command execution\n\
              run_enabled = {}\n\n\
+             # Enable or disable the merged PDF capabilities (pdf.*)\n\
+             pdf_enabled = {}\n\n\
              # Per-role disk quotas enforced when MONOAGENS_RBAC_ENABLED=1 (bytes)\n\
              [role_quotas]\n\
-             {}",
+             {}\n\n\
+             # PDF RAG settings (merged distribution; canonical config is this file)\n\
+             [pdf]\n\
+             version = {}\n\
+             chunk_chars = {}\n\
+             chunk_overlap_chars = {}\n\
+             default_top_k = {}\n\
+             max_top_k = {}\n\
+             max_pages_per_read = {}\n\
+             embed_endpoint = {}\n\
+             rrf_k = {}\n\
+             bm25_k1 = {}\n\
+             bm25_b = {}\n",
             self.version,
             root_line,
             self.max_file_bytes,
@@ -191,7 +219,21 @@ impl WorkspaceConfig {
             self.max_output_bytes,
             self.default_quota_bytes,
             self.run_enabled,
+            self.pdf_enabled,
             role_lines,
+            self.pdf.version,
+            self.pdf.chunk_chars,
+            self.pdf.chunk_overlap_chars,
+            self.pdf.default_top_k,
+            self.pdf.max_top_k,
+            self.pdf.max_pages_per_read,
+            match self.pdf.embed_endpoint.as_deref() {
+                Some(ep) if !ep.trim().is_empty() => format_toml_string(ep),
+                _ => "\"\"".to_owned(),
+            },
+            self.pdf.rrf_k,
+            self.pdf.bm25_k1,
+            self.pdf.bm25_b,
         )
     }
 
@@ -260,6 +302,8 @@ mod tests {
             default_quota_bytes: 2_000_000,
             role_quotas: default_role_quotas(),
             run_enabled: false,
+            pdf_enabled: false,
+            pdf: PdfReaderConfig::default(),
         };
         cfg.role_quotas.insert("vip".to_owned(), 99_999);
         let rendered = cfg.to_toml_string();

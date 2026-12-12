@@ -1,13 +1,20 @@
-//! `plugin-workspace`: Sandboxed per-actor workspace Waist-2 capability plugin.
+//! `plugin-workspace`: Sandboxed per-actor workspace Waist-2 capability plugin, with the
+//! PDF RAG capabilities (`pdf.*`) merged in as the same distribution's canonical PDF support.
 //!
 //! Declares `workspace.read`, `workspace.write`, `workspace.edit`, `workspace.grep`,
 //! `workspace.glob`, and bounded `workspace.run` under `cap:workspace`, enforcing strict
 //! per-actor path containment, symlink escape rejection, binary text guards, file-size
-//! limits, and optional RBAC role quotas.
+//! limits, and optional RBAC role quotas. When `[pdf]`/`pdf_enabled` allows, it also serves
+//! `pdf.index`, `pdf.search`, `pdf.read_page`, `pdf.list`, and `pdf.delete` under the same
+//! place, with PDF state (`pdf_rag_index.json`) in the workspace state directory. There is
+//! no standalone `plugin-pdf-reader` body, config file, plugin id, or state path.
 
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod pdf_body;
+pub mod pdf_config;
+pub mod pdf_rag;
 pub mod sandbox;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -33,6 +40,8 @@ use serde_json::{Value, json};
 pub use config::{
     WorkspaceConfig, is_rbac_enabled_from_env, resolve_state_dir_from_env,
 };
+pub use pdf_body::{PdfBlobResolver, PdfReaderBody};
+pub use pdf_config::PdfReaderConfig;
 use sandbox::{
     SandboxError, check_write_limits, display_relative, effective_quota_bytes, ensure_actor_root,
     recursive_dir_bytes, resolve_actor_key, resolve_in_sandbox, validate_utf8_text, write_atomic,
@@ -1221,4 +1230,165 @@ fn spawn_capped_reader<R: Read + Send + 'static>(
         }
         let _ = done_tx.send(());
     });
+}
+        let _ = done_tx.send(());
+    });
+}
+
+/// Combined workspace + PDF body serving one Waist-2 identity (`plugin-workspace` /
+/// `cap:workspace`). Workspace capabilities route to [`WorkspaceBody`]; `pdf.*` capabilities
+/// route to [`PdfReaderBody`] (when enabled via `pdf_enabled`), preserving each inner body's
+/// audience, place-ownership, held-action, and attachment-access checks.
+pub struct WorkspacePdfBody {
+    workspace: WorkspaceBody,
+    pdf: Option<PdfReaderBody>,
+}
+
+impl WorkspacePdfBody {
+    /// Builds the combined body from canonical `workspace.toml` configuration. The `[pdf]`
+    /// section and `MONOAGENS_EMBED_ENDPOINT` override feed the PDF body; PDF state lives in
+    /// `state_dir` alongside workspace state.
+    #[must_use]
+    pub fn new(config: WorkspaceConfig, state_dir: Option<PathBuf>) -> Self {
+        let pdf_enabled = config.pdf_enabled;
+        let mut pdf_config = config.pdf.clone();
+        if let Some(ep) = crate::pdf_config::load_embed_endpoint_from_env() {
+            pdf_config.embed_endpoint = Some(ep);
+        }
+        let workspace = WorkspaceBody::with_config(config);
+        Self::from_workspace(workspace, pdf_config, pdf_enabled, state_dir)
+    }
+
+    /// Builds the combined body around a preconfigured workspace body (e.g. CLI `--root` /
+    /// `--body-id` / `--place` overrides), aligning the PDF body's identity to it.
+    #[must_use]
+    pub fn from_workspace(
+        workspace: WorkspaceBody,
+        mut pdf_config: PdfReaderConfig,
+        pdf_enabled: bool,
+        state_dir: Option<PathBuf>,
+    ) -> Self {
+        if let Some(ep) = crate::pdf_config::load_embed_endpoint_from_env() {
+            pdf_config.embed_endpoint = Some(ep);
+        }
+        let pdf = pdf_enabled.then(|| {
+            PdfReaderBody::new(pdf_config, state_dir)
+                .with_body_id(workspace.body_id.clone())
+                .with_place(workspace.place.clone())
+        });
+        Self { workspace, pdf }
+    }
+
+    /// Attaches the Gateway `blob/get` resolver used by `pdf.index` for `blob_ref` inputs.
+    #[must_use]
+    pub fn with_blob_resolver(mut self, resolver: Arc<dyn PdfBlobResolver>) -> Self {
+        if let Some(pdf) = self.pdf.take() {
+            self.pdf = Some(pdf.with_blob_resolver(resolver));
+        }
+        self
+    }
+
+    /// Returns the inner workspace body.
+    #[must_use]
+    pub fn workspace(&self) -> &WorkspaceBody {
+        &self.workspace
+    }
+
+    /// Returns the inner PDF body when PDF capabilities are enabled.
+    #[must_use]
+    pub fn pdf(&self) -> Option<&PdfReaderBody> {
+        self.pdf.as_ref()
+    }
+
+    /// Advances the virtual clock on both inner bodies.
+    pub fn set_now_ms(&mut self, now_ms: u64) {
+        self.workspace.set_now_ms(now_ms);
+        if let Some(pdf) = &mut self.pdf {
+            pdf.set_now_ms(now_ms);
+        }
+    }
+
+    fn is_pdf_capability(capability_id: &str) -> bool {
+        matches!(
+            capability_id,
+            "pdf.index" | "pdf.search" | "pdf.read_page" | "pdf.list" | "pdf.delete"
+        )
+    }
+}
+
+impl BodyHandler for WorkspacePdfBody {
+    fn discover(&mut self, params: BodyDiscoverParams) -> Result<BodyDiscoverResult, Waist2Error> {
+        let mut result = self.workspace.discover(params)?;
+        if let Some(pdf) = &self.pdf {
+            let mut capabilities = result.capabilities;
+            capabilities.extend(pdf.descriptors());
+            sort_capabilities(&mut capabilities);
+            result.capabilities = capabilities;
+            if !result.places.contains(pdf.place()) {
+                result.places.push(pdf.place().clone());
+            }
+            result
+                .places
+                .sort_by(|a, b| a.as_str().cmp(b.as_str()));
+            result.places.dedup();
+        }
+        Ok(result)
+    }
+
+    fn discover_meta(&self) -> Option<Value> {
+        let mut meta = self.workspace.discover_meta()?;
+        if let Some(pdf) = &self.pdf
+            && let Some(pdf_labels) = pdf
+                .discover_meta()
+                .and_then(|m| m.get("capability_labels").cloned())
+                .and_then(|v| v.as_object().cloned())
+            && let Some(labels) = meta
+                .get_mut("capability_labels")
+                .and_then(Value::as_object_mut)
+        {
+            for (key, value) in pdf_labels {
+                labels.insert(key, value);
+            }
+        }
+        Some(meta)
+    }
+
+    fn execute(&mut self, params: ActionExecuteParams) -> Result<ActionExecuteResult, Waist2Error> {
+        if Self::is_pdf_capability(params.capability_id.as_str()) {
+            return match &mut self.pdf {
+                Some(pdf) => pdf.execute(params),
+                None => Err(Waist2Error::unknown_capability(&params.capability_id)),
+            };
+        }
+        self.workspace.execute(params)
+    }
+
+    fn cancel(&mut self, params: ActionCancelParams) -> Result<ActionCancelResult, Waist2Error> {
+        let pdf_owned = self
+            .pdf
+            .as_ref()
+            .is_some_and(|pdf| pdf.holds_action(&params.action_id));
+        if pdf_owned {
+            return self.pdf.as_mut().expect("pdf present").cancel(params);
+        }
+        self.workspace.cancel(params)
+    }
+
+    fn resolve_approval(
+        &mut self,
+        params: ApprovalResolveParams,
+    ) -> Result<ApprovalResolveResult, Waist2Error> {
+        let pdf_owned = self
+            .pdf
+            .as_ref()
+            .is_some_and(|pdf| pdf.holds_action(&params.action_id));
+        if pdf_owned {
+            return self.pdf.as_mut().expect("pdf present").resolve_approval(params);
+        }
+        self.workspace.resolve_approval(params)
+    }
+
+    fn on_percept(&mut self, params: PerceptEmitParams) -> Result<PerceptEmitResult, Waist2Error> {
+        self.workspace.on_percept(params)
+    }
 }
