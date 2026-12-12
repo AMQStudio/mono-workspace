@@ -26,8 +26,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use monoagens_body_kit::{capability_schema_hash, make_refused_receipt, make_terminal_receipt};
-use monoagens_body_sdk::{
+use monoharness_body_kit::{capability_schema_hash, make_refused_receipt, make_terminal_receipt};
+use monoharness_body_sdk::{
     ActionCancelParams, ActionCancelResult, ActionExecuteParams, ActionExecuteResult, ActionId,
     ApprovalResolveParams, ApprovalResolveResult, Audience, BodyDiscoverParams, BodyDiscoverResult,
     BodyHandler, BodyId, CURRENT_PROTOCOL_VERSION, CapabilityDescriptor, CapabilityFlags,
@@ -900,7 +900,7 @@ impl BodyHandler for WorkspaceBody {
         }
 
         let is_delivery_probe = params.payload.as_bytes() == b"delivery-timing-probe"
-            || params.headers.meta.get("org.monoagens.delivery_probe")
+            || params.headers.meta.get("org.monoharness.delivery_probe")
                 == Some(&MetaValue::Bool(true));
         if is_delivery_probe {
             let receipt = make_terminal_receipt(
@@ -1243,7 +1243,7 @@ pub struct WorkspacePdfBody {
 
 impl WorkspacePdfBody {
     /// Builds the combined body from canonical `workspace.toml` configuration. The `[pdf]`
-    /// section and `MONOAGENS_EMBED_ENDPOINT` override feed the PDF body; PDF state lives in
+    /// section and `MONOHARNESS_EMBED_ENDPOINT` override feed the PDF body; PDF state lives in
     /// `state_dir` alongside workspace state.
     #[must_use]
     pub fn new(config: WorkspaceConfig, state_dir: Option<PathBuf>) -> Self {

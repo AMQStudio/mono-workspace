@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use lopdf::{Document, Object};
-use monoagens_body_sdk::sha256_hex;
+use monoharness_body_sdk::sha256_hex;
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

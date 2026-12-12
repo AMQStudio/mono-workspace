@@ -12,10 +12,10 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use monoagens_body_kit::{
+use monoharness_body_kit::{
     HonestCueThresholds, capability_schema_hash, make_refused_receipt, make_terminal_receipt,
 };
-use monoagens_body_sdk::{
+use monoharness_body_sdk::{
     ActionCancelParams, ActionCancelResult, ActionExecuteParams, ActionExecuteResult, ActionId,
     ApprovalResolveParams, ApprovalResolveResult, Audience, BodyDiscoverParams, BodyDiscoverResult,
     BodyHandler, BodyId, CURRENT_PROTOCOL_VERSION, CapabilityDescriptor, CapabilityFlags,
@@ -502,7 +502,7 @@ impl BodyHandler for PdfReaderBody {
         let now = Time::from_millis(self.clock_now_ms);
         let payload_bytes = params.payload.as_bytes();
         let is_delivery_probe = payload_bytes == b"delivery-timing-probe"
-            || params.headers.meta.get("org.monoagens.delivery_probe")
+            || params.headers.meta.get("org.monoharness.delivery_probe")
                 == Some(&MetaValue::Bool(true));
         let is_tck_probe = is_delivery_probe
             || matches!(

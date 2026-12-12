@@ -5,8 +5,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::symlink;
 use std::process::{Command, Stdio};
 
-use monoagens_body_kit::PersistentBodyRuntime;
-use monoagens_body_sdk::{
+use monoharness_body_kit::PersistentBodyRuntime;
+use monoharness_body_sdk::{
     ActionExecuteParams, ActionExecuteResult, ActionId, ActorId, Audience, BodyDiscoverParams,
     BodyHandler, CapabilityId, OpaquePayload, PlaceId, ReceiptOutcome, Waist2ErrorCode,
     Waist2Headers,
@@ -580,7 +580,7 @@ fn subprocess_config_auto_init_reload_and_state_dir_precedence() {
 
     let bin = env!("CARGO_BIN_EXE_plugin-workspace");
 
-    // 1. First spawn auto-initializes workspace.toml and uses MONOAGENS_PLUGIN_STATE_DIR
+    // 1. First spawn auto-initializes workspace.toml and uses MONOHARNESS_PLUGIN_STATE_DIR
     let discover_req = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -604,9 +604,9 @@ fn subprocess_config_auto_init_reload_and_state_dir_precedence() {
     });
 
     let mut child = Command::new(bin)
-        .env("MONOAGENS_PLUGIN_CONFIG", &cfg_path)
-        .env("MONOAGENS_PLUGIN_STATE_DIR", &plugin_state)
-        .env("MONOAGENS_BODY_STATE_DIR", &body_state)
+        .env("MONOHARNESS_PLUGIN_CONFIG", &cfg_path)
+        .env("MONOHARNESS_PLUGIN_STATE_DIR", &plugin_state)
+        .env("MONOHARNESS_BODY_STATE_DIR", &body_state)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -623,7 +623,7 @@ fn subprocess_config_auto_init_reload_and_state_dir_precedence() {
     assert!(cfg_path.exists(), "workspace.toml should be auto-initialized");
     assert!(
         plugin_state.join("workspaces").join("per_alice").join("note.txt").exists(),
-        "MONOAGENS_PLUGIN_STATE_DIR must take precedence over MONOAGENS_BODY_STATE_DIR"
+        "MONOHARNESS_PLUGIN_STATE_DIR must take precedence over MONOHARNESS_BODY_STATE_DIR"
     );
     assert!(!body_state.exists());
 
@@ -646,8 +646,8 @@ fn subprocess_config_auto_init_reload_and_state_dir_precedence() {
     });
 
     let mut child2 = Command::new(bin)
-        .env("MONOAGENS_PLUGIN_CONFIG", &cfg_path)
-        .env("MONOAGENS_PLUGIN_STATE_DIR", &plugin_state)
+        .env("MONOHARNESS_PLUGIN_CONFIG", &cfg_path)
+        .env("MONOHARNESS_PLUGIN_STATE_DIR", &plugin_state)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

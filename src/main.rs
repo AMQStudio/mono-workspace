@@ -1,4 +1,4 @@
-//! Standalone `plugin-workspace` Waist-2 (`monoagens.body.v1`) NDJSON `stdio` binary.
+//! Standalone `plugin-workspace` Waist-2 (`monoharness.body.v1`) NDJSON `stdio` binary.
 //!
 //! Serves the merged distribution: `workspace.*` capabilities plus `pdf.*` capabilities
 //! under the same `plugin-workspace` / `cap:workspace` identity, with bidirectional
@@ -13,8 +13,8 @@ use std::io::{self, BufRead, Write};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
-use monoagens_body_kit::PersistentBodyRuntime;
-use monoagens_body_sdk::{
+use monoharness_body_kit::PersistentBodyRuntime;
+use monoharness_body_sdk::{
     BlobGetResult, BodyId, InboundFrame, OutboundBuilder, PlaceId, RpcId, Waist2Response,
     parse_inbound_line, verify_blob_get,
 };

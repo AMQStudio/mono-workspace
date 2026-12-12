@@ -1,8 +1,8 @@
 //! Self-managed plugin configuration and state directory resolution for `plugin-workspace`.
 //!
-//! Reads `MONOAGENS_PLUGIN_CONFIG` (auto-generating a commented default `workspace.toml`
+//! Reads `MONOHARNESS_PLUGIN_CONFIG` (auto-generating a commented default `workspace.toml`
 //! on first run only when the env var is set and non-empty) and resolves persistent state
-//! via `MONOAGENS_PLUGIN_STATE_DIR` with fallback to `MONOAGENS_BODY_STATE_DIR`.
+//! via `MONOHARNESS_PLUGIN_STATE_DIR` with fallback to `MONOHARNESS_BODY_STATE_DIR`.
 
 #![forbid(unsafe_code)]
 
@@ -11,19 +11,19 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use monoagens_body_kit::load_state_dir_from_env;
+use monoharness_body_kit::load_state_dir_from_env;
 use serde::{Deserialize, Serialize};
 
 use crate::pdf_config::PdfReaderConfig;
 
 /// Environment variable pointing to the plugin's self-managed TOML config file.
-pub const ENV_PLUGIN_CONFIG: &str = "MONOAGENS_PLUGIN_CONFIG";
+pub const ENV_PLUGIN_CONFIG: &str = "MONOHARNESS_PLUGIN_CONFIG";
 
 /// Environment variable pointing to the plugin's self-managed state directory.
-pub const ENV_PLUGIN_STATE_DIR: &str = "MONOAGENS_PLUGIN_STATE_DIR";
+pub const ENV_PLUGIN_STATE_DIR: &str = "MONOHARNESS_PLUGIN_STATE_DIR";
 
 /// Environment variable toggled by Gateway when RBAC enforcement is active (`"1"`).
-pub const ENV_RBAC_ENABLED: &str = "MONOAGENS_RBAC_ENABLED";
+pub const ENV_RBAC_ENABLED: &str = "MONOHARNESS_RBAC_ENABLED";
 
 /// Current schema version for `workspace.toml`.
 pub const WORKSPACE_CONFIG_VERSION: u32 = 1;
@@ -51,7 +51,7 @@ pub fn default_role_quotas() -> BTreeMap<String, u64> {
     ])
 }
 
-/// Self-managed configuration loaded from `workspace.toml` (`MONOAGENS_PLUGIN_CONFIG`).
+/// Self-managed configuration loaded from `workspace.toml` (`MONOHARNESS_PLUGIN_CONFIG`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkspaceConfig {
@@ -87,9 +87,9 @@ impl Default for WorkspaceConfig {
 }
 
 impl WorkspaceConfig {
-    /// Loads configuration from `MONOAGENS_PLUGIN_CONFIG` if set and non-empty.
+    /// Loads configuration from `MONOHARNESS_PLUGIN_CONFIG` if set and non-empty.
     ///
-    /// - When `MONOAGENS_PLUGIN_CONFIG` is unset or empty, returns [`Self::default()`] without
+    /// - When `MONOHARNESS_PLUGIN_CONFIG` is unset or empty, returns [`Self::default()`] without
     ///   creating any files on disk (safe for offline conformance runs).
     /// - When set to a non-existent path, creates parent directories, writes a commented
     ///   default `workspace.toml`, and returns [`Self::default()`].
@@ -173,17 +173,17 @@ impl WorkspaceConfig {
     pub fn to_toml_string(&self) -> String {
         let root_line = match self.root.as_deref() {
             Some(r) if !r.trim().is_empty() => format!("root = {}", format_toml_string(r)),
-            _ => "# root = \"/var/lib/monoagens/workspaces\"".to_owned(),
+            _ => "# root = \"/var/lib/monoharness/workspaces\"".to_owned(),
         };
         let mut role_lines = String::new();
         for (role, quota) in &self.role_quotas {
             role_lines.push_str(&format!("{role} = {quota}\n"));
         }
         format!(
-            "# MonoAgens Workspace plugin configuration (self-managed)\n\
+            "# MonoHarness Workspace plugin configuration (self-managed)\n\
              version = {}\n\n\
              # Optional override for the workspace root directory\n\
-             # (defaults to <MONOAGENS_PLUGIN_STATE_DIR>/workspaces or temp dir)\n\
+             # (defaults to <MONOHARNESS_PLUGIN_STATE_DIR>/workspaces or temp dir)\n\
              {}\n\n\
              # Maximum file size allowed for workspace.read / write / edit / grep (bytes)\n\
              max_file_bytes = {}\n\n\
@@ -197,7 +197,7 @@ impl WorkspaceConfig {
              run_enabled = {}\n\n\
              # Enable or disable the merged PDF capabilities (pdf.*)\n\
              pdf_enabled = {}\n\n\
-             # Per-role disk quotas enforced when MONOAGENS_RBAC_ENABLED=1 (bytes)\n\
+             # Per-role disk quotas enforced when MONOHARNESS_RBAC_ENABLED=1 (bytes)\n\
              [role_quotas]\n\
              {}\n\n\
              # PDF RAG settings (merged distribution; canonical config is this file)\n\
@@ -249,12 +249,12 @@ impl WorkspaceConfig {
         if let Some(state_dir) = resolve_state_dir_from_env() {
             return state_dir.join("workspaces");
         }
-        env::temp_dir().join("monoagens-workspaces")
+        env::temp_dir().join("monoharness-workspaces")
     }
 }
 
-/// Resolves the state directory from `MONOAGENS_PLUGIN_STATE_DIR` first,
-/// falling back to `MONOAGENS_BODY_STATE_DIR`.
+/// Resolves the state directory from `MONOHARNESS_PLUGIN_STATE_DIR` first,
+/// falling back to `MONOHARNESS_BODY_STATE_DIR`.
 #[must_use]
 pub fn resolve_state_dir_from_env() -> Option<PathBuf> {
     env::var_os(ENV_PLUGIN_STATE_DIR)
@@ -263,7 +263,7 @@ pub fn resolve_state_dir_from_env() -> Option<PathBuf> {
         .or_else(load_state_dir_from_env)
 }
 
-/// Returns `true` if `MONOAGENS_RBAC_ENABLED` is `"1"`.
+/// Returns `true` if `MONOHARNESS_RBAC_ENABLED` is `"1"`.
 #[must_use]
 pub fn is_rbac_enabled_from_env() -> bool {
     env::var(ENV_RBAC_ENABLED).ok().as_deref() == Some("1")

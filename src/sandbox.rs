@@ -8,7 +8,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use monoagens_body_sdk::Audience;
+use monoharness_body_sdk::Audience;
 use serde_json::Value;
 
 use crate::config::WorkspaceConfig;

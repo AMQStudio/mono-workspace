@@ -1,21 +1,21 @@
 //! PDF configuration for the `[pdf]` section of `workspace.toml` (canonical config for the
 //! merged `plugin-workspace` distribution; there is no standalone `pdf-reader.toml`).
-//! The embedding endpoint may still be overridden via `MONOAGENS_EMBED_ENDPOINT`.
+//! The embedding endpoint may still be overridden via `MONOHARNESS_EMBED_ENDPOINT`.
 
 use std::env;
 use std::path::PathBuf;
 
-use monoagens_body_kit::load_state_dir_from_env;
+use monoharness_body_kit::load_state_dir_from_env;
 use serde::{Deserialize, Serialize};
 
 /// Environment variable pointing to the plugin's self-managed TOML config file.
-pub const ENV_PLUGIN_CONFIG: &str = "MONOAGENS_PLUGIN_CONFIG";
+pub const ENV_PLUGIN_CONFIG: &str = "MONOHARNESS_PLUGIN_CONFIG";
 
 /// Environment variable pointing to the plugin's self-managed state directory.
-pub const ENV_PLUGIN_STATE_DIR: &str = "MONOAGENS_PLUGIN_STATE_DIR";
+pub const ENV_PLUGIN_STATE_DIR: &str = "MONOHARNESS_PLUGIN_STATE_DIR";
 
 /// Environment variable overriding the optional local embedding HTTP sidecar endpoint.
-pub const ENV_EMBED_ENDPOINT: &str = "MONOAGENS_EMBED_ENDPOINT";
+pub const ENV_EMBED_ENDPOINT: &str = "MONOHARNESS_EMBED_ENDPOINT";
 
 /// Current schema version for the `[pdf]` section.
 pub const PDF_READER_CONFIG_VERSION: u32 = 1;
@@ -125,7 +125,7 @@ impl PdfReaderConfig {
         Ok(cfg)
     }
 
-    /// Returns the effective embedding sidecar endpoint URL, checking `MONOAGENS_EMBED_ENDPOINT`
+    /// Returns the effective embedding sidecar endpoint URL, checking `MONOHARNESS_EMBED_ENDPOINT`
     /// first and falling back to `self.embed_endpoint`.
     #[must_use]
     pub fn resolved_embed_endpoint(&self) -> Option<String> {
@@ -139,7 +139,7 @@ impl PdfReaderConfig {
     }
 }
 
-/// Reads `MONOAGENS_EMBED_ENDPOINT` if set and non-empty.
+/// Reads `MONOHARNESS_EMBED_ENDPOINT` if set and non-empty.
 #[must_use]
 pub fn load_embed_endpoint_from_env() -> Option<String> {
     env::var_os(ENV_EMBED_ENDPOINT)
@@ -147,8 +147,8 @@ pub fn load_embed_endpoint_from_env() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Resolves the state directory from `MONOAGENS_PLUGIN_STATE_DIR` first,
-/// falling back to `MONOAGENS_BODY_STATE_DIR`.
+/// Resolves the state directory from `MONOHARNESS_PLUGIN_STATE_DIR` first,
+/// falling back to `MONOHARNESS_BODY_STATE_DIR`.
 #[must_use]
 pub fn resolve_state_dir_from_env() -> Option<PathBuf> {
     env::var_os(ENV_PLUGIN_STATE_DIR)
