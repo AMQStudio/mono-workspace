@@ -1,0 +1,54 @@
+{
+  "schema": 1,
+  "id": "workspace",
+  "canonical_name": "Workspace",
+  "fallback": ["requested", "en", "canonical_name"],
+  "locales": {
+    "en": {
+      "display_name": "Workspace",
+      "summary": "Let the agent work with files and PDFs in a safe, separate space for each person.",
+      "description": "Gives the agent a sandboxed folder per person to read, write and search files, run bounded commands, and index PDF documents so it can answer from their pages. One distribution serves both file work and PDF reading.",
+      "setup_guidance": "Choose a workspace root in workspace.toml (or accept the default under the state directory). Enable the PDF section in the same file to turn PDF indexing on or off.",
+      "permissions": "Every person is confined to their own folder: paths cannot escape, file sizes and disk quotas are enforced, and command execution can be disabled entirely in config. PDF access follows the same per-person rules.",
+      "labels": {
+        "workspace.read": "Read Files",
+        "workspace.write": "Write Files",
+        "workspace.edit": "Edit Files",
+        "workspace.glob": "Find Files",
+        "workspace.grep": "Search File Contents",
+        "workspace.run": "Run Commands",
+        "pdf.index": "Index PDFs",
+        "pdf.search": "Search in PDFs",
+        "pdf.read_page": "Read PDF Pages",
+        "pdf.list": "List PDFs",
+        "pdf.delete": "Delete PDFs"
+      }
+    },
+    "id": {
+      "display_name": "Workspace",
+      "summary": "Biarkan agen bekerja dengan berkas dan PDF di ruang aman yang terpisah untuk setiap orang.",
+      "description": "Memberi agen folder sandbox per orang untuk membaca, menulis, dan mencari berkas, menjalankan perintah terbatas, serta mengindeks dokumen PDF agar dapat menjawab dari halamannya. Satu distribusi melayani pekerjaan berkas dan pembacaan PDF sekaligus.",
+      "setup_guidance": "Pilih root workspace di workspace.toml (atau terima bawaan di bawah direktori state). Aktifkan bagian PDF di berkas yang sama untuk menyalakan atau mematikan pengindeksan PDF.",
+      "permissions": "Setiap orang terbatas pada foldernya sendiri: jalur tidak dapat keluar, ukuran berkas dan kuota disk ditegakkan, dan eksekusi perintah dapat dimatikan sepenuhnya di konfigurasi. Akses PDF mengikuti aturan per-orang yang sama.",
+      "labels": {
+        "workspace.read": "Baca Berkas",
+        "workspace.write": "Tulis Berkas",
+        "workspace.edit": "Edit Berkas",
+        "workspace.glob": "Cari Berkas",
+        "workspace.grep": "Telusuri Isi Berkas",
+        "workspace.run": "Jalankan Perintah",
+        "pdf.index": "Indeks PDF",
+        "pdf.search": "Cari dalam PDF",
+        "pdf.read_page": "Baca Halaman PDF",
+        "pdf.list": "Daftar PDF",
+        "pdf.delete": "Hapus PDF"
+      }
+    }
+  },
+  "technical": {
+    "binary": "plugin-workspace",
+    "waist2": "monoagens.body.v1",
+    "protocol_version": "1.0",
+    "capabilities": ["workspace.read", "workspace.write", "workspace.edit", "workspace.grep", "workspace.glob", "workspace.run", "pdf.index", "pdf.search", "pdf.read_page", "pdf.list", "pdf.delete"]
+  }
+}
