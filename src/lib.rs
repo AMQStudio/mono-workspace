@@ -1231,9 +1231,6 @@ fn spawn_capped_reader<R: Read + Send + 'static>(
         let _ = done_tx.send(());
     });
 }
-        let _ = done_tx.send(());
-    });
-}
 
 /// Combined workspace + PDF body serving one Waist-2 identity (`plugin-workspace` /
 /// `cap:workspace`). Workspace capabilities route to [`WorkspaceBody`]; `pdf.*` capabilities
