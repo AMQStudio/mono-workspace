@@ -31,7 +31,7 @@ fn build_real_pdf(title: Option<&str>, page_texts: &[&str]) -> Vec<u8> {
         "Encoding" => "WinAnsiEncoding",
     });
     let resources_id = doc.add_object(dictionary! {
-        "F1" => dictionary! { "F1" => font_id },
+        "Font" => dictionary! { "F1" => font_id },
     });
 
     let mut kids: Vec<Object> = Vec::with_capacity(page_texts.len());
@@ -200,9 +200,16 @@ fn pdf_index_search_read_list_delete_through_combined_body() {
         "pdf.search",
         json!({ "query": "quick brown fox", "doc_id": doc_id }),
     );
+    assert_eq!(
+        hits["total_hits"], 1,
+        "pdf.search should return one hit: {hits}"
+    );
     assert!(
-        hits.to_string().contains("quick brown fox"),
-        "pdf.search should cite the page text: {hits}"
+        hits["hits"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("quick brown fox"),
+        "pdf.search hit text should cite the page text: {hits}"
     );
 
     let page = exec_cap(
@@ -212,7 +219,10 @@ fn pdf_index_search_read_list_delete_through_combined_body() {
         json!({ "doc_id": doc_id, "start_page": 1 }),
     );
     assert!(
-        page.to_string().contains("quick brown fox"),
+        page["pages"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("quick brown fox"),
         "pdf.read_page should return page text: {page}"
     );
 
@@ -262,7 +272,17 @@ fn pdf_index_via_blob_ref_uses_attached_resolver() {
         "pdf.search",
         json!({ "query": "attachment access", "doc_id": doc_id }),
     );
-    assert!(hits.to_string().contains("attachment access"), "{hits}");
+    assert_eq!(
+        hits["total_hits"], 1,
+        "pdf.search should return one hit: {hits}"
+    );
+    assert!(
+        hits["hits"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("attachment access"),
+        "{hits}"
+    );
 }
 
 #[test]
