@@ -145,6 +145,10 @@ fn discover_merges_workspace_and_pdf_under_one_place() {
     assert_eq!(res.places, vec![PlaceId::new("cap:workspace")]);
     let ids: Vec<&str> = res.capabilities.iter().map(|c| c.id.as_str()).collect();
     for expected in [
+        "artifact.get",
+        "artifact.list",
+        "artifact.version",
+        "artifact.write",
         "workspace.read",
         "workspace.run",
         "pdf.index",

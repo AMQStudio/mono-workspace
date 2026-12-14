@@ -21,7 +21,11 @@
         "pdf.search": "Search in PDFs",
         "pdf.read_page": "Read PDF Pages",
         "pdf.list": "List PDFs",
-        "pdf.delete": "Delete PDFs"
+        "pdf.delete": "Delete PDFs",
+        "artifact.list": "List Artifacts",
+        "artifact.get": "Get Artifact",
+        "artifact.write": "Write Artifact",
+        "artifact.version": "Add Artifact Version"
       }
     },
     "id": {
@@ -41,7 +45,11 @@
         "pdf.search": "Cari dalam PDF",
         "pdf.read_page": "Baca Halaman PDF",
         "pdf.list": "Daftar PDF",
-        "pdf.delete": "Hapus PDF"
+        "pdf.delete": "Hapus PDF",
+        "artifact.list": "Daftar Artefak",
+        "artifact.get": "Ambil Artefak",
+        "artifact.write": "Tulis Artefak",
+        "artifact.version": "Tambah Versi Artefak"
       }
     }
   },
@@ -49,6 +57,6 @@
     "binary": "plugin-workspace",
     "waist2": "monoharness.body.v1",
     "protocol_version": "1.0",
-    "capabilities": ["workspace.read", "workspace.write", "workspace.edit", "workspace.grep", "workspace.glob", "workspace.run", "pdf.index", "pdf.search", "pdf.read_page", "pdf.list", "pdf.delete"]
+    "capabilities": ["workspace.read", "workspace.write", "workspace.edit", "workspace.grep", "workspace.glob", "workspace.run", "pdf.index", "pdf.search", "pdf.read_page", "pdf.list", "pdf.delete", "artifact.list", "artifact.get", "artifact.write", "artifact.version"]
   }
 }

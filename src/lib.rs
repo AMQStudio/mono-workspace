@@ -2,7 +2,8 @@
 //! PDF RAG capabilities (`pdf.*`) merged in as the same distribution's canonical PDF support.
 //!
 //! Declares `workspace.read`, `workspace.write`, `workspace.edit`, `workspace.grep`,
-//! `workspace.glob`, and bounded `workspace.run` under `cap:workspace`, enforcing strict
+//! `workspace.glob`, bounded `workspace.run`, and workspace-owned `artifact.list`,
+//! `artifact.get`, `artifact.write`, `artifact.version` under `cap:workspace`, enforcing strict
 //! per-actor path containment, symlink escape rejection, binary text guards, file-size
 //! limits, and optional RBAC role quotas. When `[pdf]`/`pdf_enabled` allows, it also serves
 //! `pdf.index`, `pdf.search`, `pdf.read_page`, `pdf.list`, and `pdf.delete` under the same
@@ -11,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod artifacts;
 pub mod config;
 pub mod pdf_body;
 pub mod pdf_config;
@@ -37,9 +39,8 @@ use monoharness_body_sdk::{
 use regex::Regex;
 use serde_json::{Value, json};
 
-pub use config::{
-    WorkspaceConfig, is_rbac_enabled_from_env, resolve_state_dir_from_env,
-};
+pub use artifacts::{Artifact, ArtifactVersion};
+pub use config::{WorkspaceConfig, is_rbac_enabled_from_env, resolve_state_dir_from_env};
 pub use pdf_body::{PdfBlobResolver, PdfReaderBody};
 pub use pdf_config::PdfReaderConfig;
 use sandbox::{
@@ -149,8 +150,107 @@ impl WorkspaceBody {
         &self.workspace_root
     }
 
+    fn current_timestamp_ms(&self) -> u64 {
+        if self.clock_now_ms > 0 {
+            self.clock_now_ms
+        } else {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        }
+    }
+
     fn capability_descriptors(&self) -> Vec<CapabilityDescriptor> {
         let specs = [
+            (
+                "artifact.list",
+                "List versioned workspace artifacts stored under .artifacts/ in the actor's sandbox workspace. Payload JSON: {\"soul_id\"?: string, \"place\"?: string}",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "soul_id": { "type": "string" },
+                        "place": { "type": "string" },
+                        "session_place": { "type": "string" }
+                    }
+                }),
+                CapabilityFlags {
+                    communicative: false,
+                    identity_changing: false,
+                    irreversible: false,
+                    ..CapabilityFlags::default()
+                },
+                5u64,
+                false,
+            ),
+            (
+                "artifact.get",
+                "Fetch a single versioned artifact and its revision history from .artifacts/<id>.json in the actor's sandbox workspace. Payload JSON: {\"id\": string}",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string" }
+                    },
+                    "required": ["id"]
+                }),
+                CapabilityFlags {
+                    communicative: false,
+                    identity_changing: false,
+                    irreversible: false,
+                    ..CapabilityFlags::default()
+                },
+                5u64,
+                false,
+            ),
+            (
+                "artifact.write",
+                "Create or update a versioned artifact under .artifacts/<id>.json in the actor's sandbox workspace (enforces path confinement and disk quota). Payload JSON: {\"id\"?: string, \"title\"?: string, \"kind\"?: string, \"content\"?: string, \"mime_type\"?: string, \"soul_id\"?: string, \"place\"?: string}",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string" },
+                        "title": { "type": "string" },
+                        "kind": { "type": "string" },
+                        "type": { "type": "string" },
+                        "content": { "type": "string" },
+                        "mime_type": { "type": "string" },
+                        "soul_id": { "type": "string" },
+                        "place": { "type": "string" },
+                        "session_place": { "type": "string" }
+                    }
+                }),
+                CapabilityFlags {
+                    communicative: false,
+                    identity_changing: false,
+                    irreversible: false,
+                    ..CapabilityFlags::default()
+                },
+                10u64,
+                false,
+            ),
+            (
+                "artifact.version",
+                "Append a new 1-based revision to an existing artifact in .artifacts/<id>.json inside the actor's sandbox workspace (enforces path confinement and disk quota). Payload JSON: {\"id\": string, \"content\": string, \"mime_type\"?: string, \"kind\"?: string, \"title\"?: string}",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string" },
+                        "content": { "type": "string" },
+                        "mime_type": { "type": "string" },
+                        "kind": { "type": "string" },
+                        "type": { "type": "string" },
+                        "title": { "type": "string" }
+                    },
+                    "required": ["id", "content"]
+                }),
+                CapabilityFlags {
+                    communicative: false,
+                    identity_changing: false,
+                    irreversible: false,
+                    ..CapabilityFlags::default()
+                },
+                10u64,
+                false,
+            ),
             (
                 "workspace.read",
                 "Read lines of a UTF-8 text file inside the actor's sandbox workspace. Payload JSON: {\"path\": string, \"offset\"?: int, \"limit\"?: int}",
@@ -318,13 +418,36 @@ impl WorkspaceBody {
         let quota_bytes = effective_quota_bytes(&self.config, payload, self.rbac_enabled);
 
         match cap {
+            "artifact.list" => {
+                artifacts::list_artifacts(&actor_root, payload, self.config.max_file_bytes)
+            }
+            "artifact.get" => {
+                artifacts::get_artifact(&actor_root, payload, self.config.max_file_bytes)
+            }
+            "artifact.write" => artifacts::write_artifact(
+                &actor_root,
+                payload,
+                self.config.max_file_bytes,
+                quota_bytes,
+                self.current_timestamp_ms(),
+            ),
+            "artifact.version" => artifacts::version_artifact(
+                &actor_root,
+                payload,
+                self.config.max_file_bytes,
+                quota_bytes,
+                self.current_timestamp_ms(),
+            ),
             "workspace.read" => self.cap_read(&actor_root, payload),
             "workspace.write" => self.cap_write(&actor_root, payload, quota_bytes),
             "workspace.edit" => self.cap_edit(&actor_root, payload, quota_bytes),
             "workspace.grep" => self.cap_grep(&actor_root, payload),
             "workspace.glob" => self.cap_glob(&actor_root, payload),
             "workspace.run" => self.cap_run(&actor_root, payload, quota_bytes),
-            _ => Err(OpError::failed("ERR_UNKNOWN_CAPABILITY", format!("unknown capability: {cap}"))),
+            _ => Err(OpError::failed(
+                "ERR_UNKNOWN_CAPABILITY",
+                format!("unknown capability: {cap}"),
+            )),
         }
     }
 
@@ -339,10 +462,9 @@ impl WorkspaceBody {
             }
         })?;
         if meta.is_dir() {
-            return Err(SandboxError::IsDirectory(format!(
-                "path '{raw_path}' is a directory"
-            ))
-            .into());
+            return Err(
+                SandboxError::IsDirectory(format!("path '{raw_path}' is a directory")).into(),
+            );
         }
         if meta.len() > self.config.max_file_bytes {
             return Err(SandboxError::FileTooLarge {
@@ -363,7 +485,9 @@ impl WorkspaceBody {
         let limit = payload
             .get("limit")
             .and_then(Value::as_u64)
-            .map_or(DEFAULT_READ_LIMIT, |v| (v as usize).clamp(1, MAX_READ_LIMIT));
+            .map_or(DEFAULT_READ_LIMIT, |v| {
+                (v as usize).clamp(1, MAX_READ_LIMIT)
+            });
 
         let lines: Vec<&str> = text.lines().collect();
         let total_lines = lines.len();
@@ -393,10 +517,10 @@ impl WorkspaceBody {
 
         let target = resolve_in_sandbox(actor_root, raw_path)?;
         if target == actor_root {
-            return Err(
-                SandboxError::IsDirectory("cannot overwrite workspace root directory".to_owned())
-                    .into(),
-            );
+            return Err(SandboxError::IsDirectory(
+                "cannot overwrite workspace root directory".to_owned(),
+            )
+            .into());
         }
         if let Ok(meta) = fs::symlink_metadata(&target)
             && meta.is_dir()
@@ -458,10 +582,9 @@ impl WorkspaceBody {
             }
         })?;
         if meta.is_dir() {
-            return Err(SandboxError::IsDirectory(format!(
-                "path '{raw_path}' is a directory"
-            ))
-            .into());
+            return Err(
+                SandboxError::IsDirectory(format!("path '{raw_path}' is a directory")).into(),
+            );
         }
         if meta.len() > self.config.max_file_bytes {
             return Err(SandboxError::FileTooLarge {
@@ -622,10 +745,7 @@ impl WorkspaceBody {
                 }))
             }
             "count" => {
-                let limited: BTreeMap<String, usize> = counts
-                    .into_iter()
-                    .take(limit)
-                    .collect();
+                let limited: BTreeMap<String, usize> = counts.into_iter().take(limit).collect();
                 let total: usize = limited.values().sum();
                 Ok(json!({
                     "counts": limited,
@@ -835,6 +955,10 @@ impl BodyHandler for WorkspaceBody {
         Some(serde_json::json!({
             "display_name": "Workspace",
             "capability_labels": {
+                "artifact.list": "List Artifacts",
+                "artifact.get": "Get Artifact",
+                "artifact.write": "Write Artifact",
+                "artifact.version": "Add Artifact Version",
                 "workspace.read": "Read Files",
                 "workspace.write": "Write Files",
                 "workspace.edit": "Edit Files",
@@ -853,7 +977,11 @@ impl BodyHandler for WorkspaceBody {
         let cap_str = params.capability_id.as_str();
         if !matches!(
             cap_str,
-            "workspace.read"
+            "artifact.list"
+                | "artifact.get"
+                | "artifact.write"
+                | "artifact.version"
+                | "workspace.read"
                 | "workspace.write"
                 | "workspace.edit"
                 | "workspace.grep"
@@ -1035,14 +1163,15 @@ impl BodyHandler for WorkspaceBody {
     }
 }
 
-struct OpError {
+#[derive(Debug)]
+pub(crate) struct OpError {
     reason_code: &'static str,
     detail: String,
     refused: bool,
 }
 
 impl OpError {
-    fn failed(reason_code: &'static str, detail: impl Into<String>) -> Self {
+    pub(crate) fn failed(reason_code: &'static str, detail: impl Into<String>) -> Self {
         Self {
             reason_code,
             detail: detail.into(),
@@ -1050,7 +1179,7 @@ impl OpError {
         }
     }
 
-    fn refused(reason_code: &'static str, detail: impl Into<String>) -> Self {
+    pub(crate) fn refused(reason_code: &'static str, detail: impl Into<String>) -> Self {
         Self {
             reason_code,
             detail: detail.into(),
@@ -1069,7 +1198,10 @@ impl From<SandboxError> for OpError {
     }
 }
 
-fn required_nonempty_str<'a>(payload: &'a Value, field: &str) -> Result<&'a str, OpError> {
+pub(crate) fn required_nonempty_str<'a>(
+    payload: &'a Value,
+    field: &str,
+) -> Result<&'a str, OpError> {
     let val = payload
         .get(field)
         .and_then(Value::as_str)
@@ -1182,10 +1314,8 @@ fn collect_sandbox_files(canonical_root: &Path, start: &Path) -> Result<Vec<Path
         let Ok(entries) = fs::read_dir(&canon_dir) else {
             continue;
         };
-        let mut child_paths: Vec<PathBuf> = entries
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .collect();
+        let mut child_paths: Vec<PathBuf> =
+            entries.filter_map(Result::ok).map(|e| e.path()).collect();
         child_paths.sort();
 
         for path in child_paths {
@@ -1324,9 +1454,7 @@ impl BodyHandler for WorkspacePdfBody {
             if !result.places.contains(pdf.place()) {
                 result.places.push(pdf.place().clone());
             }
-            result
-                .places
-                .sort_by(|a, b| a.as_str().cmp(b.as_str()));
+            result.places.sort_by(|a, b| a.as_str().cmp(b.as_str()));
             result.places.dedup();
         }
         Ok(result)
@@ -1380,7 +1508,11 @@ impl BodyHandler for WorkspacePdfBody {
             .as_ref()
             .is_some_and(|pdf| pdf.holds_action(&params.action_id));
         if pdf_owned {
-            return self.pdf.as_mut().expect("pdf present").resolve_approval(params);
+            return self
+                .pdf
+                .as_mut()
+                .expect("pdf present")
+                .resolve_approval(params);
         }
         self.workspace.resolve_approval(params)
     }
