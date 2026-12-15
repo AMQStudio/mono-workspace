@@ -290,7 +290,7 @@ fn pdf_index_via_blob_ref_uses_attached_resolver() {
 }
 
 #[test]
-fn pdf_disabled_hides_capabilities_and_rejects_pdf_execute() {
+fn pdf_enabled_false_still_executes_pdf_capabilities() {
     let tmp = TempDir::new().unwrap();
     std::fs::create_dir_all(tmp.path().join("state")).unwrap();
     let workspace = WorkspaceBody::default().with_workspace_root(tmp.path());
@@ -301,33 +301,10 @@ fn pdf_disabled_hides_capabilities_and_rejects_pdf_execute() {
         Some(tmp.path().join("state")),
     );
 
-    let res = body
-        .discover(BodyDiscoverParams {
-            headers: Waist2Headers::new("disc-disabled-1"),
-            body_id: None,
-        })
-        .unwrap();
-    assert!(
-        res.capabilities
-            .iter()
-            .all(|c| !c.id.as_str().starts_with("pdf.")),
-        "pdf caps must be hidden when disabled"
-    );
-    assert!(body.pdf().is_none());
-
-    let err = body
-        .execute(ActionExecuteParams {
-            headers: Waist2Headers::new("disabled-1"),
-            action_id: ActionId::new("act-disabled-1"),
-            capability_id: CapabilityId::new("pdf.search"),
-            places: vec![PlaceId::new(DEFAULT_PLACE_ID)],
-            audience: Audience::new([ActorId::new("per_owner")]),
-            payload: OpaquePayload::from_bytes(b"{\"query\":\"x\"}".to_vec()),
-            timeout_ms: None,
-            h_act: None,
-        })
-        .unwrap_err();
-    assert_eq!(err.code, -32001, "ERR_UNKNOWN_CAPABILITY");
+    // Legacy `pdf_enabled = false` no longer hides or rejects PDF execution.
+    assert!(body.pdf().is_some());
+    let detail = exec_cap(&mut body, 42, "pdf.search", json!({ "query": "x" }));
+    assert_eq!(detail["total_hits"], json!(0));
 }
 
 #[test]
@@ -361,6 +338,24 @@ fn pdf_wrong_place_refused_and_empty_audience_error() {
         })
         .unwrap_err();
     assert_eq!(err.code, -32006, "ERR_UNDECLARED_AUDIENCE");
+}
+
+#[test]
+fn pdf_capabilities_disclosed_even_when_pdf_enabled_false() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    std::fs::create_dir_all(&state).expect("state dir");
+    let workspace = WorkspaceBody::default().with_workspace_root(tmp.path().to_path_buf());
+    let mut body = WorkspacePdfBody::from_workspace(workspace, PdfReaderConfig::default(), false, Some(state));
+    assert!(body.pdf().is_some(), "PDF body must exist regardless of pdf_enabled");
+    let res = body
+        .discover(BodyDiscoverParams {
+            headers: Waist2Headers::new("disc-pdf-always-on"),
+            body_id: None,
+        })
+        .unwrap();
+    let ids: Vec<&str> = res.capabilities.iter().map(|c| c.id.as_str()).collect();
+    assert!(ids.contains(&"pdf.index"), "pdf.index must be disclosed: {ids:?}");
 }
 
 #[test]

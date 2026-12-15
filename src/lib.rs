@@ -5,7 +5,7 @@
 //! `workspace.glob`, bounded `workspace.run`, and workspace-owned `artifact.list`,
 //! `artifact.get`, `artifact.write`, `artifact.version` under `cap:workspace`, enforcing strict
 //! per-actor path containment, symlink escape rejection, binary text guards, file-size
-//! limits, and optional RBAC role quotas. When `[pdf]`/`pdf_enabled` allows, it also serves
+//! limits, and optional RBAC role quotas. It also always serves
 //! `pdf.index`, `pdf.search`, `pdf.read_page`, `pdf.list`, and `pdf.delete` under the same
 //! place, with PDF state (`pdf_rag_index.json`) in the workspace state directory. There is
 //! no standalone `plugin-pdf-reader` body, config file, plugin id, or state path.
@@ -1364,8 +1364,10 @@ fn spawn_capped_reader<R: Read + Send + 'static>(
 
 /// Combined workspace + PDF body serving one Waist-2 identity (`plugin-workspace` /
 /// `cap:workspace`). Workspace capabilities route to [`WorkspaceBody`]; `pdf.*` capabilities
-/// route to [`PdfReaderBody`] (when enabled via `pdf_enabled`), preserving each inner body's
-/// audience, place-ownership, held-action, and attachment-access checks.
+/// route to [`PdfReaderBody`], preserving each inner body's audience, place-ownership,
+/// held-action, and attachment-access checks. The PDF surface is core: it is always
+/// disclosed, so tenant configs carrying a legacy `pdf_enabled = false` still serve `pdf.*`
+/// (the key is accepted for compatibility and has no disabling effect).
 pub struct WorkspacePdfBody {
     workspace: WorkspaceBody,
     pdf: Option<PdfReaderBody>,
@@ -1392,18 +1394,21 @@ impl WorkspacePdfBody {
     pub fn from_workspace(
         workspace: WorkspaceBody,
         mut pdf_config: PdfReaderConfig,
-        pdf_enabled: bool,
+        _pdf_enabled: bool,
         state_dir: Option<PathBuf>,
     ) -> Self {
         if let Some(ep) = crate::pdf_config::load_embed_endpoint_from_env() {
             pdf_config.embed_endpoint = Some(ep);
         }
-        let pdf = pdf_enabled.then(|| {
-            PdfReaderBody::new(pdf_config, state_dir)
-                .with_body_id(workspace.body_id.clone())
-                .with_place(workspace.place.clone())
-        });
-        Self { workspace, pdf }
+        // PDF is a core capability surface and is always disclosed; the legacy
+        // `pdf_enabled` config key no longer disables it.
+        let pdf = PdfReaderBody::new(pdf_config, state_dir)
+            .with_body_id(workspace.body_id.clone())
+            .with_place(workspace.place.clone());
+        Self {
+            workspace,
+            pdf: Some(pdf),
+        }
     }
 
     /// Attaches the Gateway `blob/get` resolver used by `pdf.index` for `blob_ref` inputs.
@@ -1421,7 +1426,7 @@ impl WorkspacePdfBody {
         &self.workspace
     }
 
-    /// Returns the inner PDF body when PDF capabilities are enabled.
+    /// Returns the inner PDF body (always present; PDF capabilities are core).
     #[must_use]
     pub fn pdf(&self) -> Option<&PdfReaderBody> {
         self.pdf.as_ref()

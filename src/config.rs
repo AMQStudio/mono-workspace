@@ -63,7 +63,9 @@ pub struct WorkspaceConfig {
     pub default_quota_bytes: u64,
     pub role_quotas: BTreeMap<String, u64>,
     pub run_enabled: bool,
-    /// Enables the merged PDF capabilities (`pdf.*`) alongside `workspace.*`.
+    /// Legacy toggle for the merged PDF capabilities (`pdf.*`). Accepted when
+    /// parsing existing configs but no longer disables the PDF surface, which
+    /// is always disclosed; the default remains `true`.
     pub pdf_enabled: bool,
     /// PDF RAG settings from the `[pdf]` section of `workspace.toml`.
     pub pdf: PdfReaderConfig,
