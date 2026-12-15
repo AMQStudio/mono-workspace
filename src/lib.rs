@@ -73,6 +73,7 @@ pub struct WorkspaceBody {
     rbac_enabled: bool,
     held_actions: HashSet<ActionId>,
     clock_now_ms: u64,
+    blob_resolver: Option<Arc<dyn PdfBlobResolver>>,
 }
 
 impl Default for WorkspaceBody {
@@ -96,7 +97,16 @@ impl WorkspaceBody {
             rbac_enabled,
             held_actions: HashSet::new(),
             clock_now_ms: 0,
+            blob_resolver: None,
         }
+    }
+
+    /// Attaches a Gateway `blob/get` resolver so `workspace.stage_blob` can materialize
+    /// uploaded non-PDF attachments inside the actor's sandbox directory.
+    #[must_use]
+    pub fn with_blob_resolver(mut self, resolver: Arc<dyn PdfBlobResolver>) -> Self {
+        self.blob_resolver = Some(resolver);
+        self
     }
 
     /// Overrides the body identifier.
@@ -215,7 +225,9 @@ impl WorkspaceBody {
                         "mime_type": { "type": "string" },
                         "soul_id": { "type": "string" },
                         "place": { "type": "string" },
-                        "session_place": { "type": "string" }
+                        "session_place": { "type": "string" },
+                        "pinned": { "type": "boolean" },
+                        "origin": { "type": "string", "enum": ["auto", "manual"] }
                     }
                 }),
                 CapabilityFlags {
@@ -225,6 +237,86 @@ impl WorkspaceBody {
                     ..CapabilityFlags::default()
                 },
                 10u64,
+                false,
+            ),
+            (
+                "artifact.rename",
+                "Rename an existing workspace artifact under .artifacts/<id>.json. Payload JSON: {\"id\": string, \"title\": string}",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string" },
+                        "title": { "type": "string" }
+                    },
+                    "required": ["id", "title"]
+                }),
+                CapabilityFlags {
+                    communicative: false,
+                    identity_changing: false,
+                    irreversible: false,
+                    ..CapabilityFlags::default()
+                },
+                5u64,
+                false,
+            ),
+            (
+                "artifact.pin",
+                "Pin or unpin an artifact so pinned items appear first in the archive. Payload JSON: {\"id\": string, \"pinned\"?: bool}",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string" },
+                        "pinned": { "type": "boolean" }
+                    },
+                    "required": ["id"]
+                }),
+                CapabilityFlags {
+                    communicative: false,
+                    identity_changing: false,
+                    irreversible: false,
+                    ..CapabilityFlags::default()
+                },
+                5u64,
+                false,
+            ),
+            (
+                "artifact.delete",
+                "Delete a workspace artifact JSON record under .artifacts/<id>.json inside the actor's sandbox workspace. Payload JSON: {\"id\": string}",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string" }
+                    },
+                    "required": ["id"]
+                }),
+                CapabilityFlags {
+                    communicative: false,
+                    identity_changing: false,
+                    irreversible: true,
+                    ..CapabilityFlags::default()
+                },
+                10u64,
+                false,
+            ),
+            (
+                "workspace.stage_blob",
+                "Materialize a Gateway attachment blob (by blob_ref) into the actor's isolated .uploads/ sandbox folder so Python or workspace tools can inspect non-PDF files safely. Payload JSON: {\"blob_ref\": string, \"filename\"?: string, \"path\"?: string}",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "blob_ref": { "type": "string" },
+                        "filename": { "type": "string" },
+                        "path": { "type": "string" }
+                    },
+                    "required": ["blob_ref"]
+                }),
+                CapabilityFlags {
+                    communicative: false,
+                    identity_changing: false,
+                    irreversible: false,
+                    ..CapabilityFlags::default()
+                },
+                20u64,
                 false,
             ),
             (
@@ -438,6 +530,22 @@ impl WorkspaceBody {
                 quota_bytes,
                 self.current_timestamp_ms(),
             ),
+            "artifact.rename" => artifacts::rename_artifact(
+                &actor_root,
+                payload,
+                self.config.max_file_bytes,
+                quota_bytes,
+                self.current_timestamp_ms(),
+            ),
+            "artifact.pin" => artifacts::pin_artifact(
+                &actor_root,
+                payload,
+                self.config.max_file_bytes,
+                quota_bytes,
+                self.current_timestamp_ms(),
+            ),
+            "artifact.delete" => artifacts::delete_artifact(&actor_root, payload),
+            "workspace.stage_blob" => self.cap_stage_blob(&actor_root, payload, quota_bytes),
             "workspace.read" => self.cap_read(&actor_root, payload),
             "workspace.write" => self.cap_write(&actor_root, payload, quota_bytes),
             "workspace.edit" => self.cap_edit(&actor_root, payload, quota_bytes),
@@ -938,6 +1046,93 @@ impl WorkspaceBody {
             "stderr": stderr_str,
         }))
     }
+
+    fn cap_stage_blob(
+        &self,
+        actor_root: &Path,
+        payload: &Value,
+        quota_bytes: u64,
+    ) -> Result<Value, OpError> {
+        let blob_ref = required_nonempty_str(payload, "blob_ref")?;
+        let resolver = self.blob_resolver.as_ref().ok_or_else(|| {
+            OpError::failed(
+                "ERR_BLOB_UNAVAILABLE",
+                "Gateway blob/get resolver is not wired in this workspace body",
+            )
+        })?;
+        let bytes = resolver
+            .fetch_blob(blob_ref)
+            .map_err(|detail| OpError::failed("ERR_BLOB_FETCH", detail))?;
+
+        let rel_path = match payload
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(p) => p.to_owned(),
+            None => {
+                let raw_name = payload
+                    .get("filename")
+                    .and_then(Value::as_str)
+                    .unwrap_or("attachment.bin");
+                format!(".uploads/{}", sanitize_upload_filename(raw_name))
+            }
+        };
+
+        let target = resolve_in_sandbox(actor_root, &rel_path)?;
+        if target == actor_root {
+            return Err(SandboxError::IsDirectory(
+                "stage target cannot be workspace root".to_owned(),
+            )
+            .into());
+        }
+        check_write_limits(
+            actor_root,
+            &target,
+            bytes.len() as u64,
+            self.config.max_file_bytes,
+            quota_bytes,
+        )?;
+        write_atomic(&target, &bytes)?;
+
+        Ok(json!({
+            "path": display_relative(actor_root, &target),
+            "byte_len": bytes.len(),
+            "sha256": monoharness_body_sdk::sha256_hex(&bytes),
+        }))
+    }
+}
+
+fn sanitize_upload_filename(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+    let mut cleaned: String = base
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '.' || ch == '_' || ch == '-' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    while cleaned.starts_with('.') {
+        cleaned.remove(0);
+    }
+    if cleaned.is_empty() || cleaned == ".." {
+        return "attachment.bin".to_owned();
+    }
+    if cleaned.len() > 128 {
+        if let Some(dot) = cleaned.rfind('.')
+            && cleaned.len() - dot <= 16
+        {
+            let ext = cleaned[dot..].to_owned();
+            let prefix_len = 128 - ext.len();
+            return format!("{}{}", &cleaned[..prefix_len], ext);
+        }
+        cleaned.truncate(128);
+    }
+    cleaned
 }
 
 impl BodyHandler for WorkspaceBody {
@@ -959,12 +1154,16 @@ impl BodyHandler for WorkspaceBody {
                 "artifact.get": "Get Artifact",
                 "artifact.write": "Write Artifact",
                 "artifact.version": "Add Artifact Version",
+                "artifact.rename": "Rename Artifact",
+                "artifact.pin": "Pin Artifact",
+                "artifact.delete": "Delete Artifact",
                 "workspace.read": "Read Files",
                 "workspace.write": "Write Files",
                 "workspace.edit": "Edit Files",
                 "workspace.glob": "Find Files",
                 "workspace.grep": "Search Files",
-                "workspace.run": "Run Commands"
+                "workspace.run": "Run Commands",
+                "workspace.stage_blob": "Stage Attachment Blob"
             }
         }))
     }
@@ -981,12 +1180,16 @@ impl BodyHandler for WorkspaceBody {
                 | "artifact.get"
                 | "artifact.write"
                 | "artifact.version"
+                | "artifact.rename"
+                | "artifact.pin"
+                | "artifact.delete"
                 | "workspace.read"
                 | "workspace.write"
                 | "workspace.edit"
                 | "workspace.grep"
                 | "workspace.glob"
                 | "workspace.run"
+                | "workspace.stage_blob"
         ) {
             return Err(Waist2Error::unknown_capability(&params.capability_id));
         }
@@ -1411,9 +1614,10 @@ impl WorkspacePdfBody {
         }
     }
 
-    /// Attaches the Gateway `blob/get` resolver used by `pdf.index` for `blob_ref` inputs.
+    /// Attaches the Gateway `blob/get` resolver used by `pdf.index` and `workspace.stage_blob`.
     #[must_use]
     pub fn with_blob_resolver(mut self, resolver: Arc<dyn PdfBlobResolver>) -> Self {
+        self.workspace = self.workspace.with_blob_resolver(Arc::clone(&resolver));
         if let Some(pdf) = self.pdf.take() {
             self.pdf = Some(pdf.with_blob_resolver(resolver));
         }

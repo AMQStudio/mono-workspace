@@ -28,8 +28,8 @@ pub const ENV_RBAC_ENABLED: &str = "MONOHARNESS_RBAC_ENABLED";
 /// Current schema version for `workspace.toml`.
 pub const WORKSPACE_CONFIG_VERSION: u32 = 1;
 
-/// Default maximum readable/writable file size in bytes (2 MB).
-pub const DEFAULT_MAX_FILE_BYTES: u64 = 2_000_000;
+/// Default maximum readable/writable file size in bytes (50 MiB).
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 52_428_800;
 
 /// Default maximum `workspace.run` timeout in seconds.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 60;

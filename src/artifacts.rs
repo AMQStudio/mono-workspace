@@ -35,6 +35,82 @@ fn default_kind() -> String {
     "markdown".to_owned()
 }
 
+fn default_origin() -> String {
+    "manual".to_owned()
+}
+
+fn is_generic_title(title: &str) -> bool {
+    let normalized = title.trim().to_ascii_lowercase();
+    normalized.is_empty()
+        || matches!(
+            normalized.as_str(),
+            "untitled" | "artifact" | "mono — markdown" | "mono - markdown" | "new artifact"
+        )
+}
+
+fn truncate_title_clean(raw: &str, max_chars: usize) -> String {
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+    let mut out: String = collapsed.chars().take(max_chars.saturating_sub(1)).collect();
+    if let Some(last_space) = out.rfind(' ')
+        && last_space >= max_chars / 2
+    {
+        out.truncate(last_space);
+    }
+    out.push('…');
+    out
+}
+
+/// Derives a meaningful fallback title from artifact content when the caller
+/// omits `title` or passes a generic placeholder such as `"Mono — markdown"`.
+fn infer_title_from_content(content: &str, kind: &str) -> String {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return if kind.eq_ignore_ascii_case("html") {
+            "HTML Preview".to_owned()
+        } else {
+            "Note".to_owned()
+        };
+    }
+    if kind.eq_ignore_ascii_case("html") {
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(start) = lower.find("<title>")
+            && let Some(end) = lower[start + 7..].find("</title>")
+        {
+            let candidate = trimmed[start + 7..start + 7 + end].trim();
+            if !is_generic_title(candidate) {
+                return truncate_title_clean(candidate, 64);
+            }
+        }
+        if let Some(start) = lower.find("<h1")
+            && let Some(gt) = lower[start..].find('>')
+            && let Some(end) = lower[start + gt + 1..].find("</h1>")
+        {
+            let candidate = trimmed[start + gt + 1..start + gt + 1 + end].trim();
+            if !is_generic_title(candidate) {
+                return truncate_title_clean(candidate, 64);
+            }
+        }
+    }
+    for line in trimmed.lines() {
+        let clean = line.trim();
+        if clean.is_empty() || clean.starts_with("```") {
+            continue;
+        }
+        let heading = clean.trim_start_matches('#').trim();
+        if clean.starts_with('#') && !heading.is_empty() {
+            return truncate_title_clean(heading, 64);
+        }
+        let plain = clean.trim_start_matches(['-', '*', '>', ' ']).trim();
+        if !plain.is_empty() && !is_generic_title(plain) {
+            return truncate_title_clean(plain, 64);
+        }
+    }
+    "Note".to_owned()
+}
+
 /// A single immutable revision of an [`Artifact`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactVersion {
@@ -63,6 +139,10 @@ pub struct Artifact {
     pub soul_id: Option<String>,
     #[serde(default)]
     pub place: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default = "default_origin")]
+    pub origin: String,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     #[serde(default)]
@@ -106,6 +186,8 @@ impl Artifact {
             "mime_type": self.mime_type,
             "soul_id": self.soul_id,
             "place": self.place,
+            "pinned": self.pinned,
+            "origin": self.origin,
             "created_at_ms": self.created_at_ms,
             "updated_at_ms": self.updated_at_ms,
             "current_version": self.current_version(),
@@ -256,6 +338,8 @@ struct RevisionPatch {
     kind: Option<String>,
     soul_id: Option<String>,
     place: Option<String>,
+    pinned: Option<bool>,
+    origin: Option<String>,
 }
 
 fn apply_revision(art: &mut Artifact, patch: RevisionPatch, now_ms: u64) {
@@ -274,6 +358,12 @@ fn apply_revision(art: &mut Artifact, patch: RevisionPatch, now_ms: u64) {
     if let Some(place) = patch.place {
         art.place = Some(place);
     }
+    if let Some(pinned) = patch.pinned {
+        art.pinned = pinned;
+    }
+    if let Some(origin) = patch.origin {
+        art.origin = origin;
+    }
     art.content = patch.content.clone();
     art.updated_at_ms = now_ms;
     let version = art.next_version();
@@ -283,6 +373,79 @@ fn apply_revision(art: &mut Artifact, patch: RevisionPatch, now_ms: u64) {
         mime_type: patch.mime_type,
         created_at_ms: now_ms,
     });
+}
+
+fn optional_bool(payload: &Value, field: &str) -> Result<Option<bool>, OpError> {
+    match payload.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(OpError::failed(
+            "ERR_INVALID_ARGS",
+            format!("field '{field}' must be a boolean"),
+        )),
+    }
+}
+
+fn optional_origin(payload: &Value) -> Result<Option<String>, OpError> {
+    match optional_nonempty_trimmed(payload, "origin")? {
+        None => Ok(None),
+        Some(v) if v == "auto" || v == "manual" => Ok(Some(v)),
+        Some(other) => Err(OpError::failed(
+            "ERR_INVALID_ARGS",
+            format!("invalid artifact origin '{other}' (expected auto|manual)"),
+        )),
+    }
+}
+
+fn load_artifacts_in_dir(
+    actor_root: &Path,
+    max_file_bytes: u64,
+) -> Result<Vec<(PathBuf, Artifact)>, OpError> {
+    let artifacts_dir = resolve_in_sandbox(actor_root, ARTIFACTS_DIR_NAME)?;
+    let meta = match fs::symlink_metadata(&artifacts_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(
+                SandboxError::Io(format!("failed to inspect '{ARTIFACTS_DIR_NAME}': {e}")).into(),
+            );
+        }
+    };
+    if !meta.is_dir() {
+        return Err(SandboxError::NotDirectory(format!(
+            "'{ARTIFACTS_DIR_NAME}' is not a directory"
+        ))
+        .into());
+    }
+    let entries = fs::read_dir(&artifacts_dir)
+        .map_err(|e| SandboxError::Io(format!("failed to read '{ARTIFACTS_DIR_NAME}': {e}")))?;
+    let mut out = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        let Ok(file_meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if file_meta.file_type().is_symlink()
+            || !file_meta.is_file()
+            || file_meta.len() > max_file_bytes
+        {
+            continue;
+        }
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if file_name.starts_with('.') || !file_name.ends_with(".json") {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else { continue };
+        let Ok(mut art) = serde_json::from_slice::<Artifact>(&bytes) else {
+            continue;
+        };
+        art.normalize_versions();
+        out.push((path, art));
+    }
+    Ok(out)
 }
 
 fn save_artifact(
@@ -320,68 +483,23 @@ pub(crate) fn list_artifacts(
     let place_filter = optional_nonempty_trimmed(payload, "place")?
         .or(optional_nonempty_trimmed(payload, "session_place")?);
 
-    let artifacts_dir = resolve_in_sandbox(actor_root, ARTIFACTS_DIR_NAME)?;
-    let meta = match fs::symlink_metadata(&artifacts_dir) {
-        Ok(m) => m,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            return Ok(json!({ "artifacts": [], "count": 0 }));
-        }
-        Err(e) => {
-            return Err(
-                SandboxError::Io(format!("failed to inspect '{ARTIFACTS_DIR_NAME}': {e}")).into(),
-            );
-        }
-    };
-    if !meta.is_dir() {
-        return Err(SandboxError::NotDirectory(format!(
-            "'{ARTIFACTS_DIR_NAME}' is not a directory"
-        ))
-        .into());
-    }
-
-    let entries = fs::read_dir(&artifacts_dir)
-        .map_err(|e| SandboxError::Io(format!("failed to read '{ARTIFACTS_DIR_NAME}': {e}")))?;
-
-    let mut artifacts = Vec::new();
-    for entry in entries {
-        let Ok(entry) = entry else { continue };
-        let path = entry.path();
-        let Ok(file_meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if file_meta.file_type().is_symlink()
-            || !file_meta.is_file()
-            || file_meta.len() > max_file_bytes
-        {
-            continue;
-        }
-        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if file_name.starts_with('.') || !file_name.ends_with(".json") {
-            continue;
-        }
-        let Ok(bytes) = fs::read(&path) else { continue };
-        let Ok(mut art) = serde_json::from_slice::<Artifact>(&bytes) else {
-            continue;
-        };
-        art.normalize_versions();
-        if let Some(ref s) = soul_filter
-            && art.soul_id.as_deref() != Some(s.as_str())
-        {
-            continue;
-        }
-        if let Some(ref p) = place_filter
-            && art.place.as_deref() != Some(p.as_str())
-        {
-            continue;
-        }
-        artifacts.push(art);
-    }
+    let mut artifacts: Vec<Artifact> = load_artifacts_in_dir(actor_root, max_file_bytes)?
+        .into_iter()
+        .map(|(_, art)| art)
+        .filter(|art| {
+            soul_filter
+                .as_ref()
+                .is_none_or(|s| art.soul_id.as_deref() == Some(s.as_str()))
+                && place_filter
+                    .as_ref()
+                    .is_none_or(|p| art.place.as_deref() == Some(p.as_str()))
+        })
+        .collect();
 
     artifacts.sort_by(|a, b| {
-        b.updated_at_ms
-            .cmp(&a.updated_at_ms)
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
             .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
             .then_with(|| a.id.cmp(&b.id))
     });
@@ -435,6 +553,67 @@ pub(crate) fn write_artifact(
     let soul_opt = optional_nonempty_trimmed(payload, "soul_id")?;
     let place_opt = optional_nonempty_trimmed(payload, "place")?
         .or(optional_nonempty_trimmed(payload, "session_place")?);
+    let pinned_opt = optional_bool(payload, "pinned")?;
+    let origin_opt = optional_origin(payload)?;
+
+    let resolved_kind = kind_opt.clone().unwrap_or_else(default_kind);
+    let resolved_title_for_new = title_opt
+        .as_deref()
+        .filter(|t| !is_generic_title(t))
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            infer_title_from_content(content_opt.as_deref().unwrap_or(""), &resolved_kind)
+        });
+
+    if explicit_id.is_none()
+        && origin_opt.as_deref() == Some("auto")
+        && let Some(content) = content_opt.as_deref()
+    {
+        let mut existing = load_artifacts_in_dir(actor_root, max_file_bytes)?;
+        existing.sort_by_key(|(_, a)| std::cmp::Reverse(a.updated_at_ms));
+        if let Some((path, mut same_content)) = existing
+            .iter()
+            .find(|&(_, art)| {
+                art.place == place_opt
+                    && art.kind == resolved_kind
+                    && art.content == content
+                    && (soul_opt.is_none() || art.soul_id == soul_opt)
+            })
+            .cloned()
+        {
+            if let Some(p) = pinned_opt
+                && same_content.pinned != p
+            {
+                same_content.pinned = p;
+                same_content.updated_at_ms = now_ms;
+                return save_artifact(actor_root, &path, &same_content, max_file_bytes, quota_bytes);
+            }
+            return Ok(same_content.to_json());
+        }
+        if let Some((path, mut same_auto_topic)) = existing.into_iter().find(|(_, art)| {
+            art.origin == "auto"
+                && art.place == place_opt
+                && art.kind == resolved_kind
+                && art.title == resolved_title_for_new
+                && (soul_opt.is_none() || art.soul_id == soul_opt)
+        }) {
+            apply_revision(
+                &mut same_auto_topic,
+                RevisionPatch {
+                    content: content.to_owned(),
+                    title: Some(resolved_title_for_new),
+                    mime_type: mime_opt,
+                    kind: kind_opt,
+                    soul_id: soul_opt,
+                    place: place_opt,
+                    pinned: pinned_opt,
+                    origin: origin_opt,
+                },
+                now_ms,
+            );
+            return save_artifact(actor_root, &path, &same_auto_topic, max_file_bytes, quota_bytes);
+        }
+    }
 
     let (id, target) = match explicit_id {
         Some(id) => {
@@ -472,6 +651,8 @@ pub(crate) fn write_artifact(
                     kind: kind_opt,
                     soul_id: soul_opt,
                     place: place_opt,
+                    pinned: pinned_opt,
+                    origin: origin_opt,
                 },
                 now_ms,
             );
@@ -481,12 +662,14 @@ pub(crate) fn write_artifact(
             let content = content_opt.unwrap_or_default();
             Artifact {
                 id,
-                title: title_opt.unwrap_or_else(|| "Untitled".to_owned()),
+                title: resolved_title_for_new,
                 content: content.clone(),
                 mime_type: mime_opt.clone().unwrap_or_else(default_mime),
-                kind: kind_opt.unwrap_or_else(default_kind),
+                kind: resolved_kind,
                 soul_id: soul_opt,
                 place: place_opt,
+                pinned: pinned_opt.unwrap_or(false),
+                origin: origin_opt.unwrap_or_else(default_origin),
                 created_at_ms: now_ms,
                 updated_at_ms: now_ms,
                 versions: vec![ArtifactVersion {
@@ -500,6 +683,74 @@ pub(crate) fn write_artifact(
     };
 
     save_artifact(actor_root, &target, &art, max_file_bytes, quota_bytes)
+}
+
+/// Implements `artifact.rename`: updates an existing artifact's title.
+pub(crate) fn rename_artifact(
+    actor_root: &Path,
+    payload: &Value,
+    max_file_bytes: u64,
+    quota_bytes: u64,
+    now_ms: u64,
+) -> Result<Value, OpError> {
+    let raw_id = required_nonempty_str(payload, "id")?;
+    let id = validate_artifact_id(raw_id)?;
+    let title = required_nonempty_str(payload, "title")?.to_owned();
+    let target = resolve_artifact_path(actor_root, id)?;
+    let mut art = read_existing_artifact(&target, id, max_file_bytes)?
+        .ok_or_else(|| SandboxError::NotFound(format!("artifact '{id}' not found")))?;
+    art.title = title;
+    art.updated_at_ms = now_ms;
+    save_artifact(actor_root, &target, &art, max_file_bytes, quota_bytes)
+}
+
+/// Implements `artifact.pin`: pins or unpins an artifact so pinned items sort first.
+pub(crate) fn pin_artifact(
+    actor_root: &Path,
+    payload: &Value,
+    max_file_bytes: u64,
+    quota_bytes: u64,
+    now_ms: u64,
+) -> Result<Value, OpError> {
+    let raw_id = required_nonempty_str(payload, "id")?;
+    let id = validate_artifact_id(raw_id)?;
+    let pinned_opt = optional_bool(payload, "pinned")?;
+    let target = resolve_artifact_path(actor_root, id)?;
+    let mut art = read_existing_artifact(&target, id, max_file_bytes)?
+        .ok_or_else(|| SandboxError::NotFound(format!("artifact '{id}' not found")))?;
+    art.pinned = pinned_opt.unwrap_or(!art.pinned);
+    art.updated_at_ms = now_ms;
+    save_artifact(actor_root, &target, &art, max_file_bytes, quota_bytes)
+}
+
+/// Implements `artifact.delete`: deletes an existing artifact JSON record inside `actor_root`.
+pub(crate) fn delete_artifact(actor_root: &Path, payload: &Value) -> Result<Value, OpError> {
+    let raw_id = required_nonempty_str(payload, "id")?;
+    let id = validate_artifact_id(raw_id)?;
+    let target = resolve_artifact_path(actor_root, id)?;
+    let meta = match fs::symlink_metadata(&target) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Err(SandboxError::NotFound(format!("artifact '{id}' not found")).into());
+        }
+        Err(e) => {
+            return Err(SandboxError::Io(format!("failed to stat artifact '{id}': {e}")).into());
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(SandboxError::PathOutsideSandbox(format!(
+            "artifact '{id}' cannot be a symlink"
+        ))
+        .into());
+    }
+    if meta.is_dir() {
+        return Err(
+            SandboxError::IsDirectory(format!("artifact path for '{id}' is a directory")).into(),
+        );
+    }
+    fs::remove_file(&target)
+        .map_err(|e| SandboxError::Io(format!("failed to delete artifact '{id}': {e}")))?;
+    Ok(json!({ "ok": true, "id": id }))
 }
 
 /// Implements `artifact.version`: appends a 1-based revision to an existing artifact.
@@ -535,6 +786,8 @@ pub(crate) fn version_artifact(
             kind: kind_opt,
             soul_id: None,
             place: None,
+            pinned: None,
+            origin: None,
         },
         now_ms,
     );
@@ -601,6 +854,8 @@ mod tests {
             kind: default_kind(),
             soul_id: None,
             place: None,
+            pinned: false,
+            origin: default_origin(),
             created_at_ms: 1,
             updated_at_ms: 2,
             versions: vec![
@@ -633,5 +888,120 @@ mod tests {
         assert!(a.starts_with("art_"));
         assert_eq!(a.len(), 20);
         assert!(a[4..].bytes().all(|ch| ch.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn infer_title_and_auto_save_dedup_pin_rename_delete_work() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        let max_file = 50 * 1024 * 1024;
+        let quota = 100 * 1024 * 1024;
+
+        // 1. Auto-save with generic "Mono — markdown" derives meaningful heading title.
+        let first = write_artifact(
+            root,
+            &json!({
+                "title": "Mono — markdown",
+                "kind": "markdown",
+                "origin": "auto",
+                "place": "web:soul:chat1",
+                "content": "# Keuangan Pribadi\n\nRingkasan anggaran bulanan."
+            }),
+            max_file,
+            quota,
+            100,
+        )
+        .unwrap();
+        assert_eq!(first["title"], "Keuangan Pribadi");
+        assert_eq!(first["origin"], "auto");
+        assert_eq!(first["pinned"], false);
+        assert_eq!(first["current_version"], 1);
+        let first_id = first["id"].as_str().unwrap().to_owned();
+
+        // 2. Re-saving exact identical auto content returns existing without duplicate.
+        let dup = write_artifact(
+            root,
+            &json!({
+                "title": "Mono — markdown",
+                "kind": "markdown",
+                "origin": "auto",
+                "place": "web:soul:chat1",
+                "content": "# Keuangan Pribadi\n\nRingkasan anggaran bulanan."
+            }),
+            max_file,
+            quota,
+            150,
+        )
+        .unwrap();
+        assert_eq!(dup["id"], first_id);
+        assert_eq!(dup["current_version"], 1);
+
+        // 3. Updating content for same auto-saved topic bumps version v1 -> v2 on same artifact.
+        let updated = write_artifact(
+            root,
+            &json!({
+                "title": "Keuangan Pribadi",
+                "kind": "markdown",
+                "origin": "auto",
+                "place": "web:soul:chat1",
+                "content": "# Keuangan Pribadi\n\nAnggaran terbaru."
+            }),
+            max_file,
+            quota,
+            200,
+        )
+        .unwrap();
+        assert_eq!(updated["id"], first_id);
+        assert_eq!(updated["current_version"], 2);
+
+        // 4. Newer unpinned artifact vs pinned older artifact -> pinned sorts first.
+        let newer = write_artifact(
+            root,
+            &json!({
+                "title": "Catatan Baru",
+                "kind": "markdown",
+                "origin": "manual",
+                "place": "web:soul:chat1",
+                "content": "Isi baru"
+            }),
+            max_file,
+            quota,
+            300,
+        )
+        .unwrap();
+        let newer_id = newer["id"].as_str().unwrap().to_owned();
+
+        let pinned = pin_artifact(
+            root,
+            &json!({ "id": first_id, "pinned": true }),
+            max_file,
+            quota,
+            310,
+        )
+        .unwrap();
+        assert_eq!(pinned["pinned"], true);
+
+        let renamed = rename_artifact(
+            root,
+            &json!({ "id": first_id, "title": "Anggaran Q1" }),
+            max_file,
+            quota,
+            320,
+        )
+        .unwrap();
+        assert_eq!(renamed["title"], "Anggaran Q1");
+
+        let listed = list_artifacts(root, &json!({}), max_file).unwrap();
+        let arr = listed["artifacts"].as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["id"], first_id, "pinned artifact must sort first");
+        assert_eq!(arr[0]["title"], "Anggaran Q1");
+        assert_eq!(arr[1]["id"], newer_id);
+
+        // 5. Delete works and subsequent get fails with ERR_NOT_FOUND.
+        let del = delete_artifact(root, &json!({ "id": newer_id })).unwrap();
+        assert_eq!(del["ok"], true);
+        let err = get_artifact(root, &json!({ "id": newer_id }), max_file).unwrap_err();
+        assert_eq!(err.reason_code, "ERR_NOT_FOUND");
     }
 }

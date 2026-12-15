@@ -59,8 +59,11 @@ fn discover_lists_all_capabilities_sorted_with_hashes() {
     assert_eq!(
         ids,
         vec![
+            "artifact.delete",
             "artifact.get",
             "artifact.list",
+            "artifact.pin",
+            "artifact.rename",
             "artifact.version",
             "artifact.write",
             "workspace.edit",
@@ -68,6 +71,7 @@ fn discover_lists_all_capabilities_sorted_with_hashes() {
             "workspace.grep",
             "workspace.read",
             "workspace.run",
+            "workspace.stage_blob",
             "workspace.write",
         ]
     );
@@ -1294,4 +1298,85 @@ fn artifact_enforces_workspace_disk_quota_and_max_file_bytes() {
         too_large.receipt.as_ref().unwrap().reason_code.as_deref(),
         Some("ERR_FILE_TOO_LARGE")
     );
+}
+
+struct MockBlobResolver {
+    bytes: Vec<u8>,
+}
+
+impl plugin_workspace::PdfBlobResolver for MockBlobResolver {
+    fn fetch_blob(&self, blob_ref: &str) -> Result<Vec<u8>, String> {
+        if blob_ref == "att:soul:slide123" {
+            Ok(self.bytes.clone())
+        } else {
+            Err(format!("unknown blob {blob_ref}"))
+        }
+    }
+}
+
+#[test]
+fn workspace_stage_blob_and_artifact_lifecycle_via_body() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = WorkspaceConfig {
+        default_quota_bytes: 1024 * 1024,
+        ..WorkspaceConfig::default()
+    };
+    let mut body = WorkspaceBody::with_config(cfg)
+        .with_workspace_root(tmp.path())
+        .with_blob_resolver(std::sync::Arc::new(MockBlobResolver {
+            bytes: b"PK\x03\x04dummy-pptx-bytes".to_vec(),
+        }));
+
+    let staged = exec_cap(
+        &mut body,
+        "stage-1",
+        "workspace.stage_blob",
+        "alice",
+        json!({
+            "blob_ref": "att:soul:slide123",
+            "filename": "../evil/Deck (1).pptx"
+        }),
+    );
+    assert_eq!(staged.receipt.as_ref().unwrap().outcome, ReceiptOutcome::Done);
+    let staged_json = parse_detail(&staged);
+    assert_eq!(staged_json["path"], ".uploads/Deck__1_.pptx");
+    assert_eq!(staged_json["byte_len"], 20);
+    assert!(tmp.path().join("alice/.uploads/Deck__1_.pptx").is_file());
+
+    // Artifact write -> pin -> rename -> delete via Waist-2 body
+    let w = exec_cap(
+        &mut body,
+        "art-w1",
+        "artifact.write",
+        "alice",
+        json!({ "title": "Draft Note", "content": "Hello", "origin": "auto" }),
+    );
+    let id = parse_detail(&w)["id"].as_str().unwrap().to_owned();
+
+    let p = exec_cap(
+        &mut body,
+        "art-p1",
+        "artifact.pin",
+        "alice",
+        json!({ "id": id, "pinned": true }),
+    );
+    assert_eq!(parse_detail(&p)["pinned"], true);
+
+    let r = exec_cap(
+        &mut body,
+        "art-r1",
+        "artifact.rename",
+        "alice",
+        json!({ "id": id, "title": "Final Note" }),
+    );
+    assert_eq!(parse_detail(&r)["title"], "Final Note");
+
+    let d = exec_cap(
+        &mut body,
+        "art-d1",
+        "artifact.delete",
+        "alice",
+        json!({ "id": id }),
+    );
+    assert_eq!(parse_detail(&d)["ok"], true);
 }

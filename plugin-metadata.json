@@ -25,7 +25,11 @@
         "artifact.list": "List Artifacts",
         "artifact.get": "Get Artifact",
         "artifact.write": "Write Artifact",
-        "artifact.version": "Add Artifact Version"
+        "artifact.version": "Add Artifact Version",
+        "artifact.rename": "Rename Artifact",
+        "artifact.pin": "Pin Artifact",
+        "artifact.delete": "Delete Artifact",
+        "workspace.stage_blob": "Stage Attachment Blob"
       }
     },
     "id": {
@@ -49,7 +53,11 @@
         "artifact.list": "Daftar Artefak",
         "artifact.get": "Ambil Artefak",
         "artifact.write": "Tulis Artefak",
-        "artifact.version": "Tambah Versi Artefak"
+        "artifact.version": "Tambah Versi Artefak",
+        "artifact.rename": "Ubah Nama Artefak",
+        "artifact.pin": "Sematkan Artefak",
+        "artifact.delete": "Hapus Artefak",
+        "workspace.stage_blob": "Siapkan Berkas Lampiran"
       }
     }
   },
@@ -57,6 +65,6 @@
     "binary": "plugin-workspace",
     "waist2": "monoharness.body.v1",
     "protocol_version": "1.0",
-    "capabilities": ["workspace.read", "workspace.write", "workspace.edit", "workspace.grep", "workspace.glob", "workspace.run", "pdf.index", "pdf.search", "pdf.read_page", "pdf.list", "pdf.delete", "artifact.list", "artifact.get", "artifact.write", "artifact.version"]
+    "capabilities": ["workspace.read", "workspace.write", "workspace.edit", "workspace.grep", "workspace.glob", "workspace.run", "workspace.stage_blob", "pdf.index", "pdf.search", "pdf.read_page", "pdf.list", "pdf.delete", "artifact.list", "artifact.get", "artifact.write", "artifact.version", "artifact.rename", "artifact.pin", "artifact.delete"]
   }
 }
