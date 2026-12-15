@@ -239,7 +239,10 @@ pub fn resolve_in_sandbox(canonical_root: &Path, raw_path: &str) -> Result<PathB
                         )));
                     }
                     let resolved = fs::canonicalize(&candidate).map_err(|e| {
-                        SandboxError::Io(format!("failed to resolve '{}': {e}", candidate.display()))
+                        SandboxError::Io(format!(
+                            "failed to resolve '{}': {e}",
+                            candidate.display()
+                        ))
                     })?;
                     if !resolved.starts_with(canonical_root) {
                         return Err(SandboxError::PathOutsideSandbox(format!(
@@ -249,7 +252,10 @@ pub fn resolve_in_sandbox(canonical_root: &Path, raw_path: &str) -> Result<PathB
                     current = resolved;
                 } else {
                     let resolved = fs::canonicalize(&candidate).map_err(|e| {
-                        SandboxError::Io(format!("failed to resolve '{}': {e}", candidate.display()))
+                        SandboxError::Io(format!(
+                            "failed to resolve '{}': {e}",
+                            candidate.display()
+                        ))
                     })?;
                     if !resolved.starts_with(canonical_root) {
                         return Err(SandboxError::PathOutsideSandbox(format!(
@@ -287,6 +293,62 @@ pub fn display_relative(canonical_root: &Path, target: &Path) -> String {
         .unwrap_or_else(|_| target.to_string_lossy().replace('\\', "/"))
 }
 
+/// Infers a MIME type from a filename or relative path extension.
+#[must_use]
+pub fn infer_mime_type(path: &str) -> &'static str {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("html" | "htm") => "text/html",
+        Some("css") => "text/css",
+        Some("js" | "mjs" | "cjs") => "text/javascript",
+        Some("ts" | "tsx") => "text/typescript",
+        Some("jsx") => "text/jsx",
+        Some("json") => "application/json",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("bmp") => "image/bmp",
+        Some("pdf") => "application/pdf",
+        Some("zip") => "application/zip",
+        Some("gz" | "tgz") => "application/gzip",
+        Some("wasm") => "application/wasm",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("ogg") => "audio/ogg",
+        Some("mp4") => "video/mp4",
+        Some("webm") => "video/webm",
+        Some("woff") => "font/woff",
+        Some("woff2") => "font/woff2",
+        Some("ttf") => "font/ttf",
+        Some("md" | "markdown") => "text/markdown",
+        Some("mmd" | "mermaid") => "text/vnd.mermaid",
+        Some("csv") => "text/csv",
+        Some("xml") => "application/xml",
+        Some("yaml" | "yml") => "application/yaml",
+        Some("toml") => "application/toml",
+        Some(
+            "txt" | "log" | "rs" | "py" | "sh" | "c" | "h" | "cpp" | "hpp" | "go" | "java" | "rb"
+            | "sql" | "glsl" | "wgsl" | "vert" | "frag",
+        ) => "text/plain",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Extracts modification timestamp in milliseconds since UNIX epoch, or `0` if unavailable.
+#[must_use]
+pub fn metadata_modified_ms(meta: &fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
 /// Returns `true` if the first 4 KiB contain non-text control bytes (`[\x00-\x08\x0b\x0c\x0e-\x1f]`).
 #[must_use]
 pub fn has_binary_control_bytes(bytes: &[u8]) -> bool {
@@ -313,11 +375,15 @@ pub fn recursive_dir_bytes(dir: &Path) -> Result<u64, SandboxError> {
     let mut total = 0u64;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(current) = stack.pop() {
-        let entries = fs::read_dir(&current)
-            .map_err(|e| SandboxError::Io(format!("failed to scan '{}': {e}", current.display())))?;
+        let entries = fs::read_dir(&current).map_err(|e| {
+            SandboxError::Io(format!("failed to scan '{}': {e}", current.display()))
+        })?;
         for entry in entries {
             let entry = entry.map_err(|e| {
-                SandboxError::Io(format!("failed to read dir entry in '{}': {e}", current.display()))
+                SandboxError::Io(format!(
+                    "failed to read dir entry in '{}': {e}",
+                    current.display()
+                ))
             })?;
             let path = entry.path();
             let meta = fs::symlink_metadata(&path).map_err(|e| {
@@ -355,7 +421,9 @@ pub fn check_write_limits(
         Ok(meta) if meta.is_file() => meta.len(),
         _ => 0,
     };
-    let projected = current_used.saturating_sub(existing_len).saturating_add(new_len);
+    let projected = current_used
+        .saturating_sub(existing_len)
+        .saturating_add(new_len);
     if quota_bytes == 0 || projected > quota_bytes {
         return Err(SandboxError::QuotaExceeded {
             used: projected,
@@ -393,12 +461,16 @@ pub fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), SandboxError> {
 
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
-        return Err(SandboxError::Io(format!("failed to write temporary file: {err}")));
+        return Err(SandboxError::Io(format!(
+            "failed to write temporary file: {err}"
+        )));
     }
 
     if let Err(err) = fs::rename(&tmp_path, target) {
         let _ = fs::remove_file(&tmp_path);
-        return Err(SandboxError::Io(format!("failed to replace target file: {err}")));
+        return Err(SandboxError::Io(format!(
+            "failed to replace target file: {err}"
+        )));
     }
     Ok(())
 }

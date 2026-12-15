@@ -296,11 +296,18 @@ impl PdfReaderBody {
     }
 
     fn execute_pdf_index(&mut self, payload: &[u8]) -> Result<Value, (&'static str, String)> {
-        let args: PdfIndexArgs = serde_json::from_slice(payload)
-            .map_err(|e| ("ERR_INVALID_ARGS", format!("invalid pdf.index JSON payload: {e}")))?;
+        let args: PdfIndexArgs = serde_json::from_slice(payload).map_err(|e| {
+            (
+                "ERR_INVALID_ARGS",
+                format!("invalid pdf.index JSON payload: {e}"),
+            )
+        })?;
 
         let (bytes, source) = match (
-            args.path.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            args.path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
             args.blob_ref
                 .as_deref()
                 .map(str::trim)
@@ -312,7 +319,10 @@ impl PdfReaderBody {
         ) {
             (Some(path), _, _) => {
                 let data = fs::read(path).map_err(|e| {
-                    ("ERR_PDF_IO", format!("failed to read PDF file '{path}': {e}"))
+                    (
+                        "ERR_PDF_IO",
+                        format!("failed to read PDF file '{path}': {e}"),
+                    )
                 })?;
                 (data, path.to_owned())
             }
@@ -320,18 +330,26 @@ impl PdfReaderBody {
                 let resolver = self.blob_resolver.as_ref().ok_or_else(|| {
                     (
                         "ERR_BLOB_RESOLVER_UNAVAILABLE",
-                        format!("cannot resolve blob_ref '{bref}' without a Gateway blob/get bridge"),
+                        format!(
+                            "cannot resolve blob_ref '{bref}' without a Gateway blob/get bridge"
+                        ),
                     )
                 })?;
                 let data = resolver.fetch_blob(bref).map_err(|e| {
-                    ("ERR_PDF_BLOB_GET", format!("failed to fetch blob '{bref}': {e}"))
+                    (
+                        "ERR_PDF_BLOB_GET",
+                        format!("failed to fetch blob '{bref}': {e}"),
+                    )
                 })?;
                 (data, bref.to_owned())
             }
             (None, None, Some(b64)) => {
                 let compact: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
                 let data = BASE64_STANDARD.decode(compact).map_err(|e| {
-                    ("ERR_INVALID_ARGS", format!("invalid base64 PDF payload: {e}"))
+                    (
+                        "ERR_INVALID_ARGS",
+                        format!("invalid base64 PDF payload: {e}"),
+                    )
                 })?;
                 (data, "bytes_base64".to_owned())
             }
@@ -359,8 +377,12 @@ impl PdfReaderBody {
     }
 
     fn execute_pdf_search(&self, payload: &[u8]) -> Result<Value, (&'static str, String)> {
-        let args: PdfSearchArgs = serde_json::from_slice(payload)
-            .map_err(|e| ("ERR_INVALID_ARGS", format!("invalid pdf.search JSON payload: {e}")))?;
+        let args: PdfSearchArgs = serde_json::from_slice(payload).map_err(|e| {
+            (
+                "ERR_INVALID_ARGS",
+                format!("invalid pdf.search JSON payload: {e}"),
+            )
+        })?;
 
         let hits = self
             .index
@@ -403,7 +425,10 @@ impl PdfReaderBody {
     fn execute_pdf_list(&self, payload: &[u8]) -> Result<Value, (&'static str, String)> {
         if !payload.is_empty() {
             let _: Value = serde_json::from_slice(payload).map_err(|e| {
-                ("ERR_INVALID_ARGS", format!("invalid pdf.list JSON payload: {e}"))
+                (
+                    "ERR_INVALID_ARGS",
+                    format!("invalid pdf.list JSON payload: {e}"),
+                )
             })?;
         }
         let documents = self.index.list();

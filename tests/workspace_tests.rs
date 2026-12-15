@@ -5,6 +5,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::symlink;
 use std::process::{Command, Stdio};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use monoharness_body_kit::PersistentBodyRuntime;
 use monoharness_body_sdk::{
     ActionExecuteParams, ActionExecuteResult, ActionId, ActorId, Audience, BodyDiscoverParams,
@@ -63,16 +65,23 @@ fn discover_lists_all_capabilities_sorted_with_hashes() {
             "artifact.get",
             "artifact.list",
             "artifact.pin",
+            "artifact.preview_info",
             "artifact.rename",
             "artifact.version",
             "artifact.write",
+            "workspace.delete",
             "workspace.edit",
             "workspace.glob",
             "workspace.grep",
+            "workspace.list_dir",
+            "workspace.mkdir",
             "workspace.read",
+            "workspace.read_binary",
+            "workspace.rename",
             "workspace.run",
             "workspace.stage_blob",
             "workspace.write",
+            "workspace.write_binary",
         ]
     );
     let meta = body.discover_meta().expect("discover_meta expected");
@@ -1337,7 +1346,10 @@ fn workspace_stage_blob_and_artifact_lifecycle_via_body() {
             "filename": "../evil/Deck (1).pptx"
         }),
     );
-    assert_eq!(staged.receipt.as_ref().unwrap().outcome, ReceiptOutcome::Done);
+    assert_eq!(
+        staged.receipt.as_ref().unwrap().outcome,
+        ReceiptOutcome::Done
+    );
     let staged_json = parse_detail(&staged);
     assert_eq!(staged_json["path"], ".uploads/Deck__1_.pptx");
     assert_eq!(staged_json["byte_len"], 20);
@@ -1379,4 +1391,599 @@ fn workspace_stage_blob_and_artifact_lifecycle_via_body() {
         json!({ "id": id }),
     );
     assert_eq!(parse_detail(&d)["ok"], true);
+}
+
+#[test]
+fn file_manager_list_mkdir_rename_delete_and_security_checks() {
+    let tmp = TempDir::new().unwrap();
+    let ws_root = tmp.path().join("workspaces");
+    let outside_dir = tmp.path().join("outside");
+    fs::create_dir_all(&outside_dir).unwrap();
+    let outside_file = outside_dir.join("secret.txt");
+    fs::write(&outside_file, "top-secret").unwrap();
+
+    let mut body = WorkspaceBody::default().with_workspace_root(&ws_root);
+
+    // 1. mkdir creates nested directory safely
+    let mk = exec_cap(
+        &mut body,
+        "fm-mk-1",
+        "workspace.mkdir",
+        "alice",
+        json!({ "path": "projects/web/assets" }),
+    );
+    assert_eq!(mk.receipt.as_ref().unwrap().outcome, ReceiptOutcome::Done);
+    let mk_json = parse_detail(&mk);
+    assert_eq!(mk_json["ok"], true);
+    assert_eq!(mk_json["path"], "projects/web/assets");
+    assert_eq!(mk_json["created"], true);
+
+    // Idempotent mkdir returns created: false
+    let mk2 = exec_cap(
+        &mut body,
+        "fm-mk-2",
+        "workspace.mkdir",
+        "alice",
+        json!({ "path": "projects/web/assets" }),
+    );
+    assert_eq!(parse_detail(&mk2)["created"], false);
+
+    // Write files and an internal artifact so we verify .artifacts/ exclusion
+    let _ = exec_cap(
+        &mut body,
+        "fm-w1",
+        "workspace.write",
+        "alice",
+        json!({ "path": "projects/web/index.html", "text": "<h1>Hi</h1>" }),
+    );
+    let _ = exec_cap(
+        &mut body,
+        "fm-w2",
+        "workspace.write",
+        "alice",
+        json!({ "path": "notes.md", "text": "# Note" }),
+    );
+    let _ = exec_cap(
+        &mut body,
+        "fm-art",
+        "artifact.write",
+        "alice",
+        json!({ "id": "note1", "title": "Note", "content": "hello" }),
+    );
+
+    // 2. list_dir at root excludes .artifacts/ by default, sorts dirs before files
+    let ls_root = exec_cap(
+        &mut body,
+        "fm-ls-root",
+        "workspace.list_dir",
+        "alice",
+        json!({}),
+    );
+    assert_eq!(
+        ls_root.receipt.as_ref().unwrap().outcome,
+        ReceiptOutcome::Done
+    );
+    let ls_json = parse_detail(&ls_root);
+    assert_eq!(ls_json["path"], "");
+    assert_eq!(ls_json["count"], 2);
+    let entries = ls_json["entries"].as_array().unwrap();
+    assert_eq!(entries[0]["name"], "projects");
+    assert_eq!(entries[0]["kind"], "dir");
+    assert_eq!(entries[0]["mime"], Value::Null);
+    assert_eq!(entries[1]["name"], "notes.md");
+    assert_eq!(entries[1]["kind"], "file");
+    assert_eq!(entries[1]["mime"], "text/markdown");
+    assert_eq!(entries[1]["size_bytes"], 6);
+    assert!(entries[1]["modified_ms"].as_u64().unwrap() > 0);
+
+    // list_dir with include_artifacts: true or explicit path: ".artifacts" shows .artifacts/
+    let ls_inc = exec_cap(
+        &mut body,
+        "fm-ls-inc",
+        "workspace.list_dir",
+        "alice",
+        json!({ "include_artifacts": true }),
+    );
+    assert!(
+        parse_detail(&ls_inc)["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == ".artifacts")
+    );
+    let ls_arts = exec_cap(
+        &mut body,
+        "fm-ls-arts",
+        "workspace.list_dir",
+        "alice",
+        json!({ "path": ".artifacts" }),
+    );
+    assert_eq!(parse_detail(&ls_arts)["count"], 1);
+    assert_eq!(parse_detail(&ls_arts)["entries"][0]["name"], "note1.json");
+
+    // 3. rename / move file and directory
+    let mv_file = exec_cap(
+        &mut body,
+        "fm-mv-1",
+        "workspace.rename",
+        "alice",
+        json!({ "from": "notes.md", "to": "projects/notes-renamed.md" }),
+    );
+    assert_eq!(
+        mv_file.receipt.as_ref().unwrap().outcome,
+        ReceiptOutcome::Done
+    );
+    assert_eq!(parse_detail(&mv_file)["to"], "projects/notes-renamed.md");
+    assert!(!ws_root.join("alice/notes.md").exists());
+    assert!(ws_root.join("alice/projects/notes-renamed.md").is_file());
+
+    // Collision refused unless overwrite: true
+    let _ = exec_cap(
+        &mut body,
+        "fm-w3",
+        "workspace.write",
+        "alice",
+        json!({ "path": "a.txt", "text": "aaa" }),
+    );
+    let _ = exec_cap(
+        &mut body,
+        "fm-w4",
+        "workspace.write",
+        "alice",
+        json!({ "path": "b.txt", "text": "bbb" }),
+    );
+    let mv_collide = exec_cap(
+        &mut body,
+        "fm-mv-col",
+        "workspace.rename",
+        "alice",
+        json!({ "from": "a.txt", "to": "b.txt" }),
+    );
+    assert_eq!(
+        mv_collide.receipt.as_ref().unwrap().outcome,
+        ReceiptOutcome::Failed
+    );
+    assert_eq!(
+        mv_collide.receipt.as_ref().unwrap().reason_code.as_deref(),
+        Some("ERR_ALREADY_EXISTS")
+    );
+
+    let mv_over = exec_cap(
+        &mut body,
+        "fm-mv-over",
+        "workspace.rename",
+        "alice",
+        json!({ "from": "a.txt", "to": "b.txt", "overwrite": true }),
+    );
+    assert_eq!(
+        mv_over.receipt.as_ref().unwrap().outcome,
+        ReceiptOutcome::Done
+    );
+    assert_eq!(
+        fs::read_to_string(ws_root.join("alice/b.txt")).unwrap(),
+        "aaa"
+    );
+
+    // Cannot move directory into itself
+    let mv_self = exec_cap(
+        &mut body,
+        "fm-mv-self",
+        "workspace.rename",
+        "alice",
+        json!({ "from": "projects", "to": "projects/sub" }),
+    );
+    assert_eq!(
+        mv_self.receipt.as_ref().unwrap().outcome,
+        ReceiptOutcome::Failed
+    );
+
+    // 4. delete file, empty dir, and non-empty dir
+    let del_file = exec_cap(
+        &mut body,
+        "fm-del-file",
+        "workspace.delete",
+        "alice",
+        json!({ "path": "b.txt" }),
+    );
+    assert_eq!(
+        del_file.receipt.as_ref().unwrap().outcome,
+        ReceiptOutcome::Done
+    );
+    assert!(!ws_root.join("alice/b.txt").exists());
+
+    // Empty dir deletes without recursive: true
+    let del_empty = exec_cap(
+        &mut body,
+        "fm-del-empty",
+        "workspace.delete",
+        "alice",
+        json!({ "path": "projects/web/assets" }),
+    );
+    assert_eq!(
+        del_empty.receipt.as_ref().unwrap().outcome,
+        ReceiptOutcome::Done
+    );
+
+    // Non-empty dir fails when recursive is omitted/false
+    let del_nonempty_fail = exec_cap(
+        &mut body,
+        "fm-del-ne-fail",
+        "workspace.delete",
+        "alice",
+        json!({ "path": "projects" }),
+    );
+    assert_eq!(
+        del_nonempty_fail.receipt.as_ref().unwrap().outcome,
+        ReceiptOutcome::Failed
+    );
+    assert_eq!(
+        del_nonempty_fail
+            .receipt
+            .as_ref()
+            .unwrap()
+            .reason_code
+            .as_deref(),
+        Some("ERR_DIR_NOT_EMPTY")
+    );
+
+    // Non-empty dir succeeds with recursive: true
+    let del_rec = exec_cap(
+        &mut body,
+        "fm-del-rec",
+        "workspace.delete",
+        "alice",
+        json!({ "path": "projects", "recursive": true }),
+    );
+    assert_eq!(
+        del_rec.receipt.as_ref().unwrap().outcome,
+        ReceiptOutcome::Done
+    );
+    assert!(!ws_root.join("alice/projects").exists());
+
+    // 5. Path traversal and symlink escape rejections across all File Manager ops
+    symlink(&outside_file, ws_root.join("alice/escape_link.txt")).unwrap();
+    symlink(&outside_dir, ws_root.join("alice/escape_dir")).unwrap();
+
+    for bad in ["../outside/secret.txt", "/etc/passwd", "escape_dir"] {
+        let ls_bad = exec_cap(
+            &mut body,
+            "fm-bad-ls",
+            "workspace.list_dir",
+            "alice",
+            json!({ "path": bad }),
+        );
+        assert_eq!(
+            ls_bad.receipt.as_ref().unwrap().outcome,
+            ReceiptOutcome::Refused,
+            "list_dir should refuse {bad}"
+        );
+
+        let mk_bad = exec_cap(
+            &mut body,
+            "fm-bad-mk",
+            "workspace.mkdir",
+            "alice",
+            json!({ "path": bad }),
+        );
+        assert_eq!(
+            mk_bad.receipt.as_ref().unwrap().outcome,
+            ReceiptOutcome::Refused,
+            "mkdir should refuse {bad}"
+        );
+
+        let del_bad = exec_cap(
+            &mut body,
+            "fm-bad-del",
+            "workspace.delete",
+            "alice",
+            json!({ "path": bad, "recursive": true }),
+        );
+        assert_eq!(
+            del_bad.receipt.as_ref().unwrap().outcome,
+            ReceiptOutcome::Refused,
+            "delete should refuse {bad}"
+        );
+    }
+
+    let rn_bad = exec_cap(
+        &mut body,
+        "fm-bad-rn",
+        "workspace.rename",
+        "alice",
+        json!({ "from": "escape_link.txt", "to": "../outside/pwn.txt" }),
+    );
+    assert_eq!(
+        rn_bad.receipt.as_ref().unwrap().outcome,
+        ReceiptOutcome::Refused
+    );
+    // Deleting or renaming workspace root "." is refused
+    let del_root = exec_cap(
+        &mut body,
+        "fm-del-root",
+        "workspace.delete",
+        "alice",
+        json!({ "path": ".", "recursive": true }),
+    );
+    assert_eq!(
+        del_root.receipt.as_ref().unwrap().outcome,
+        ReceiptOutcome::Refused
+    );
+    assert!(outside_file.exists());
+}
+
+#[test]
+fn binary_read_and_write_roundtrip_and_limits() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = WorkspaceConfig {
+        max_file_bytes: 128,
+        default_quota_bytes: 256,
+        ..WorkspaceConfig::default()
+    };
+    let mut body = WorkspaceBody::with_config(cfg).with_workspace_root(tmp.path());
+
+    let png_bytes: Vec<u8> = vec![
+        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01, 0xff,
+    ];
+    let encoded = BASE64_STANDARD.encode(&png_bytes);
+
+    let wb = exec_cap(
+        &mut body,
+        "bin-w1",
+        "workspace.write_binary",
+        "alice",
+        json!({ "path": "images/sprite.png", "content_base64": encoded }),
+    );
+    assert_eq!(wb.receipt.as_ref().unwrap().outcome, ReceiptOutcome::Done);
+    let wb_json = parse_detail(&wb);
+    assert_eq!(wb_json["path"], "images/sprite.png");
+    assert_eq!(wb_json["bytes_written"], png_bytes.len());
+    assert_eq!(wb_json["mime"], "image/png");
+
+    let rb = exec_cap(
+        &mut body,
+        "bin-r1",
+        "workspace.read_binary",
+        "alice",
+        json!({ "path": "images/sprite.png" }),
+    );
+    assert_eq!(rb.receipt.as_ref().unwrap().outcome, ReceiptOutcome::Done);
+    let rb_json = parse_detail(&rb);
+    assert_eq!(rb_json["size_bytes"], png_bytes.len());
+    assert_eq!(rb_json["mime"], "image/png");
+    assert_eq!(rb_json["encoding"], "base64");
+    let decoded = BASE64_STANDARD
+        .decode(rb_json["content_base64"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(decoded, png_bytes);
+
+    // Invalid base64 fails cleanly
+    let bad_b64 = exec_cap(
+        &mut body,
+        "bin-bad-b64",
+        "workspace.write_binary",
+        "alice",
+        json!({ "path": "bad.bin", "content_base64": "not!valid!base64!!!" }),
+    );
+    assert_eq!(
+        bad_b64.receipt.as_ref().unwrap().outcome,
+        ReceiptOutcome::Failed
+    );
+    assert_eq!(
+        bad_b64.receipt.as_ref().unwrap().reason_code.as_deref(),
+        Some("ERR_INVALID_BASE64")
+    );
+
+    // Exceeding max_file_bytes is refused
+    let too_big_b64 = BASE64_STANDARD.encode(vec![0xab; 129]);
+    let big_res = exec_cap(
+        &mut body,
+        "bin-big",
+        "workspace.write_binary",
+        "alice",
+        json!({ "path": "huge.zip", "content_base64": too_big_b64 }),
+    );
+    assert_eq!(
+        big_res.receipt.as_ref().unwrap().outcome,
+        ReceiptOutcome::Refused
+    );
+    assert_eq!(
+        big_res.receipt.as_ref().unwrap().reason_code.as_deref(),
+        Some("ERR_FILE_TOO_LARGE")
+    );
+
+    // Path traversal refused
+    let trav = exec_cap(
+        &mut body,
+        "bin-trav",
+        "workspace.read_binary",
+        "alice",
+        json!({ "path": "../../etc/passwd" }),
+    );
+    assert_eq!(
+        trav.receipt.as_ref().unwrap().outcome,
+        ReceiptOutcome::Refused
+    );
+}
+
+#[test]
+fn project_bundle_artifacts_inline_workspace_dir_and_preview_info() {
+    let tmp = TempDir::new().unwrap();
+    let ws_root = tmp.path().join("workspaces");
+    let mut body = WorkspaceBody::default().with_workspace_root(&ws_root);
+    body.set_now_ms(1_700_000_100_000);
+
+    // 1. Inline multi-file project bundle
+    let created = exec_cap(
+        &mut body,
+        "pb-1",
+        "artifact.write",
+        "alice",
+        json!({
+            "id": "web-game",
+            "bundle_kind": "project",
+            "files": [
+                { "path": "index.html", "content": "<html><title>Space Dodger</title><body><script src=\"main.js\"></script></body></html>" },
+                { "path": "styles.css", "content": "body { margin: 0; }" },
+                { "path": "main.js", "content": "console.log('v1');" }
+            ]
+        }),
+    );
+    assert_eq!(
+        created.receipt.as_ref().unwrap().outcome,
+        ReceiptOutcome::Done
+    );
+    let pb_json = parse_detail(&created);
+    assert_eq!(pb_json["bundle_kind"], "project");
+    assert_eq!(pb_json["entry_file"], "index.html");
+    assert_eq!(pb_json["title"], "Space Dodger");
+    assert_eq!(pb_json["kind"], "html");
+    assert_eq!(pb_json["files"].as_array().unwrap().len(), 3);
+    assert_eq!(pb_json["preview"]["previewable"], true);
+    assert_eq!(pb_json["preview"]["preview_kind"], "html");
+    assert_eq!(pb_json["preview"]["entry_file"], "index.html");
+    assert_eq!(pb_json["preview"]["sandbox_mode"], "iframe");
+
+    // 2. Version the project bundle with updated files
+    body.set_now_ms(1_700_000_200_000);
+    let v2 = exec_cap(
+        &mut body,
+        "pb-v2",
+        "artifact.version",
+        "alice",
+        json!({
+            "id": "web-game",
+            "files": [
+                { "path": "index.html", "content": "<html><title>Space Dodger 2</title></html>" },
+                { "path": "main.js", "content": "console.log('v2');" }
+            ]
+        }),
+    );
+    assert_eq!(v2.receipt.as_ref().unwrap().outcome, ReceiptOutcome::Done);
+    assert_eq!(parse_detail(&v2)["current_version"], 2);
+    assert_eq!(parse_detail(&v2)["files"].as_array().unwrap().len(), 2);
+
+    // 3. artifact.preview_info resolves latest and specific historical versions
+    let prev_latest = exec_cap(
+        &mut body,
+        "pb-prev-2",
+        "artifact.preview_info",
+        "alice",
+        json!({ "id": "web-game" }),
+    );
+    let prev2_json = parse_detail(&prev_latest);
+    assert_eq!(prev2_json["version"], 2);
+    assert_eq!(prev2_json["previewable"], true);
+    assert_eq!(prev2_json["preview_kind"], "html");
+    assert_eq!(
+        prev2_json["entry_content"],
+        "<html><title>Space Dodger 2</title></html>"
+    );
+    assert_eq!(prev2_json["assets"].as_array().unwrap().len(), 1);
+    assert_eq!(prev2_json["sandbox"]["mode"], "iframe");
+
+    let prev_v1 = exec_cap(
+        &mut body,
+        "pb-prev-1",
+        "artifact.preview_info",
+        "alice",
+        json!({ "id": "web-game", "version": 1 }),
+    );
+    let prev1_json = parse_detail(&prev_v1);
+    assert_eq!(prev1_json["version"], 1);
+    assert_eq!(prev1_json["assets"].as_array().unwrap().len(), 2);
+
+    // 4. workspace_dir-backed project bundle
+    let _ = exec_cap(
+        &mut body,
+        "pb-ws-1",
+        "workspace.write",
+        "alice",
+        json!({ "path": "apps/demo/index.html", "text": "<html><title>Demo App</title></html>" }),
+    );
+    let _ = exec_cap(
+        &mut body,
+        "pb-ws-2",
+        "workspace.write_binary",
+        "alice",
+        json!({ "path": "apps/demo/icon.png", "content_base64": BASE64_STANDARD.encode(b"\x89PNG\r\n\x1a\n") }),
+    );
+
+    let ws_bundle = exec_cap(
+        &mut body,
+        "pb-ws-art",
+        "artifact.write",
+        "alice",
+        json!({
+            "id": "demo-app",
+            "workspace_dir": "apps/demo"
+        }),
+    );
+    assert_eq!(
+        ws_bundle.receipt.as_ref().unwrap().outcome,
+        ReceiptOutcome::Done
+    );
+    let ws_art = parse_detail(&ws_bundle);
+    assert_eq!(ws_art["bundle_kind"], "project");
+    assert_eq!(ws_art["workspace_dir"], "apps/demo");
+    assert_eq!(ws_art["entry_file"], "index.html");
+    let bundled_files = ws_art["files"].as_array().unwrap();
+    assert_eq!(bundled_files.len(), 2);
+    let icon_entry = bundled_files
+        .iter()
+        .find(|f| f["path"] == "icon.png")
+        .unwrap();
+    assert_eq!(icon_entry["encoding"], "base64");
+    assert_eq!(icon_entry["mime"], "image/png");
+
+    // Edit workspace file and snapshot v2 without passing files or content
+    let _ = exec_cap(
+        &mut body,
+        "pb-ws-edit",
+        "workspace.write",
+        "alice",
+        json!({ "path": "apps/demo/app.js", "text": "export const ready = true;" }),
+    );
+    let ws_v2 = exec_cap(
+        &mut body,
+        "pb-ws-v2",
+        "artifact.version",
+        "alice",
+        json!({ "id": "demo-app" }),
+    );
+    assert_eq!(
+        ws_v2.receipt.as_ref().unwrap().outcome,
+        ReceiptOutcome::Done
+    );
+    assert_eq!(parse_detail(&ws_v2)["files"].as_array().unwrap().len(), 3);
+
+    // 5. Path traversal in project bundle fields is refused
+    let bad_file = exec_cap(
+        &mut body,
+        "pb-bad-file",
+        "artifact.write",
+        "alice",
+        json!({
+            "bundle_kind": "project",
+            "files": [{ "path": "../escape.html", "content": "pwn" }]
+        }),
+    );
+    assert_eq!(
+        bad_file.receipt.as_ref().unwrap().outcome,
+        ReceiptOutcome::Refused
+    );
+
+    let bad_ws_dir = exec_cap(
+        &mut body,
+        "pb-bad-dir",
+        "artifact.write",
+        "alice",
+        json!({
+            "bundle_kind": "project",
+            "workspace_dir": "../outside"
+        }),
+    );
+    assert_eq!(
+        bad_ws_dir.receipt.as_ref().unwrap().outcome,
+        ReceiptOutcome::Refused
+    );
 }

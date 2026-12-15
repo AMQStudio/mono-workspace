@@ -161,7 +161,9 @@ impl WorkspaceConfig {
         if cfg.max_output_bytes == 0 {
             cfg.max_output_bytes = DEFAULT_MAX_OUTPUT_BYTES;
         }
-        cfg.pdf.validate().map_err(|e| format!("invalid [pdf] section: {e}"))?;
+        cfg.pdf
+            .validate()
+            .map_err(|e| format!("invalid [pdf] section: {e}"))?;
         cfg.pdf.embed_endpoint = cfg
             .pdf
             .embed_endpoint

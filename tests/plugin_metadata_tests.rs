@@ -15,8 +15,14 @@ fn metadata() -> Value {
 #[test]
 fn metadata_contract_en_and_id_present() {
     let m = metadata();
-    assert_eq!(m["schema"], 1);
+    assert_eq!(m["schema"], 2);
     assert_eq!(m["id"], "workspace");
+    assert_eq!(m["assistant_scope"], "all_assistants");
+    let svg = m["icon_svg"].as_str().expect("icon_svg string");
+    monoharness_body_kit::validate_icon_svg(svg).expect("valid icon_svg");
+    let visual: monoharness_body_kit::PluginVisualMetadata =
+        serde_json::from_value(m.clone()).expect("PluginVisualMetadata parses");
+    assert!(!visual.config_schema.is_empty(), "config_schema non-empty");
     assert_eq!(
         m["fallback"],
         serde_json::json!(["requested", "en", "canonical_name"])
@@ -47,6 +53,13 @@ fn metadata_contract_en_and_id_present() {
         "artifact.get",
         "artifact.write",
         "artifact.version",
+        "artifact.preview_info",
+        "workspace.list_dir",
+        "workspace.mkdir",
+        "workspace.rename",
+        "workspace.delete",
+        "workspace.read_binary",
+        "workspace.write_binary",
     ] {
         assert!(
             caps.iter().any(|c| c.as_str() == Some(required)),

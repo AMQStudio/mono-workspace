@@ -1,8 +1,207 @@
 {
-  "schema": 1,
+  "schema": 2,
   "id": "workspace",
   "canonical_name": "Workspace",
   "fallback": ["requested", "en", "canonical_name"],
+  "icon_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6z\"/><path d=\"M8 12h8\"/><path d=\"M8 16h5\"/></svg>",
+  "assistant_scope": "all_assistants",
+  "config_schema": [
+    {
+      "key": "root",
+      "type": "string",
+      "label": {
+        "en": "Workspace Root Directory",
+        "id": "Direktori Root Workspace"
+      },
+      "description": {
+        "en": "Optional custom base directory for per-person sandbox folders (defaults to state directory).",
+        "id": "Direktori dasar kustom opsional untuk folder sandbox per orang (bawaan ke direktori state)."
+      },
+      "default": "",
+      "required": false,
+      "secret": false
+    },
+    {
+      "key": "max_file_bytes",
+      "type": "number",
+      "label": {
+        "en": "Max File Size (Bytes)",
+        "id": "Ukuran Berkas Maksimum (Byte)"
+      },
+      "description": {
+        "en": "Maximum readable or writable file size in bytes (default 50 MiB).",
+        "id": "Ukuran berkas maksimum yang boleh dibaca atau ditulis dalam byte (bawaan 50 MiB)."
+      },
+      "default": 52428800,
+      "required": false,
+      "secret": false
+    },
+    {
+      "key": "timeout_secs",
+      "type": "number",
+      "label": {
+        "en": "Command Timeout (Seconds)",
+        "id": "Batas Waktu Perintah (Detik)"
+      },
+      "description": {
+        "en": "Maximum execution time in seconds for workspace.run commands.",
+        "id": "Waktu eksekusi maksimum dalam detik untuk perintah workspace.run."
+      },
+      "default": 60,
+      "required": false,
+      "secret": false
+    },
+    {
+      "key": "max_output_bytes",
+      "type": "number",
+      "label": {
+        "en": "Max Command Output (Bytes)",
+        "id": "Output Perintah Maksimum (Byte)"
+      },
+      "description": {
+        "en": "Maximum captured stdout/stderr bytes per stream for workspace.run.",
+        "id": "Batas maksimum byte stdout/stderr yang ditangkap per aliran untuk workspace.run."
+      },
+      "default": 65536,
+      "required": false,
+      "secret": false
+    },
+    {
+      "key": "default_quota_bytes",
+      "type": "number",
+      "label": {
+        "en": "Default Disk Quota (Bytes)",
+        "id": "Kuota Disk Bawaan (Byte)"
+      },
+      "description": {
+        "en": "Per-actor recursive disk quota in bytes when RBAC is inactive (default 100 MiB).",
+        "id": "Kuota disk rekursif per aktor dalam byte saat RBAC tidak aktif (bawaan 100 MiB)."
+      },
+      "default": 104857600,
+      "required": false,
+      "secret": false
+    },
+    {
+      "key": "run_enabled",
+      "type": "boolean",
+      "label": {
+        "en": "Enable Command Execution",
+        "id": "Aktifkan Eksekusi Perintah"
+      },
+      "description": {
+        "en": "Allow workspace.run to execute bounded shell commands inside the sandbox.",
+        "id": "Izinkan workspace.run menjalankan perintah shell terbatas di dalam sandbox."
+      },
+      "default": true,
+      "required": false,
+      "secret": false
+    },
+    {
+      "key": "pdf_enabled",
+      "type": "boolean",
+      "label": {
+        "en": "Enable PDF Tools",
+        "id": "Aktifkan Alat PDF"
+      },
+      "description": {
+        "en": "Enable PDF indexing, search, and page reading capabilities (pdf.*).",
+        "id": "Aktifkan kemampuan pengindeksan, pencarian, dan pembacaan halaman PDF (pdf.*)."
+      },
+      "default": true,
+      "required": false,
+      "secret": false
+    },
+    {
+      "key": "pdf.chunk_chars",
+      "type": "number",
+      "label": {
+        "en": "PDF Chunk Size (Chars)",
+        "id": "Ukuran Potongan PDF (Karakter)"
+      },
+      "description": {
+        "en": "Maximum characters per indexed PDF text chunk.",
+        "id": "Jumlah karakter maksimum per potongan teks PDF yang diindeks."
+      },
+      "default": 900,
+      "required": false,
+      "secret": false
+    },
+    {
+      "key": "pdf.chunk_overlap_chars",
+      "type": "number",
+      "label": {
+        "en": "PDF Chunk Overlap (Chars)",
+        "id": "Tumpang Tindih Potongan PDF (Karakter)"
+      },
+      "description": {
+        "en": "Character overlap between consecutive indexed PDF chunks.",
+        "id": "Jumlah karakter tumpang tindih antar potongan PDF yang berurutan."
+      },
+      "default": 150,
+      "required": false,
+      "secret": false
+    },
+    {
+      "key": "pdf.default_top_k",
+      "type": "number",
+      "label": {
+        "en": "PDF Default Top-K",
+        "id": "Top-K Bawaan PDF"
+      },
+      "description": {
+        "en": "Default number of search hits returned when top_k is omitted.",
+        "id": "Jumlah hasil pencarian bawaan saat top_k tidak diisi."
+      },
+      "default": 5,
+      "required": false,
+      "secret": false
+    },
+    {
+      "key": "pdf.max_top_k",
+      "type": "number",
+      "label": {
+        "en": "PDF Max Top-K",
+        "id": "Top-K Maksimum PDF"
+      },
+      "description": {
+        "en": "Hard upper limit on search hits returned by pdf.search.",
+        "id": "Batas atas hasil pencarian yang dikembalikan oleh pdf.search."
+      },
+      "default": 20,
+      "required": false,
+      "secret": false
+    },
+    {
+      "key": "pdf.max_pages_per_read",
+      "type": "number",
+      "label": {
+        "en": "Max PDF Pages Per Read",
+        "id": "Halaman PDF Maksimum Per Baca"
+      },
+      "description": {
+        "en": "Maximum number of pages returned per pdf.read_page invocation.",
+        "id": "Jumlah halaman maksimum yang dikembalikan per pemanggilan pdf.read_page."
+      },
+      "default": 5,
+      "required": false,
+      "secret": false
+    },
+    {
+      "key": "pdf.embed_endpoint",
+      "type": "string",
+      "label": {
+        "en": "PDF Embedding Endpoint",
+        "id": "Endpoint Embedding PDF"
+      },
+      "description": {
+        "en": "Optional local HTTP embedding sidecar URL (overridden by MONOHARNESS_EMBED_ENDPOINT).",
+        "id": "URL sidecar embedding HTTP lokal opsional (dapat ditimpa oleh MONOHARNESS_EMBED_ENDPOINT)."
+      },
+      "default": "",
+      "required": false,
+      "secret": false
+    }
+  ],
   "locales": {
     "en": {
       "display_name": "Workspace",
@@ -17,6 +216,12 @@
         "workspace.glob": "Find Files",
         "workspace.grep": "Search File Contents",
         "workspace.run": "Run Commands",
+        "workspace.list_dir": "List Directory",
+        "workspace.mkdir": "Create Directory",
+        "workspace.rename": "Rename or Move Files",
+        "workspace.delete": "Delete Files or Directories",
+        "workspace.read_binary": "Read Binary File",
+        "workspace.write_binary": "Write Binary File",
         "pdf.index": "Index PDFs",
         "pdf.search": "Search in PDFs",
         "pdf.read_page": "Read PDF Pages",
@@ -29,6 +234,7 @@
         "artifact.rename": "Rename Artifact",
         "artifact.pin": "Pin Artifact",
         "artifact.delete": "Delete Artifact",
+        "artifact.preview_info": "Get Artifact Preview Info",
         "workspace.stage_blob": "Stage Attachment Blob"
       }
     },
@@ -45,6 +251,12 @@
         "workspace.glob": "Cari Berkas",
         "workspace.grep": "Telusuri Isi Berkas",
         "workspace.run": "Jalankan Perintah",
+        "workspace.list_dir": "Daftar Direktori",
+        "workspace.mkdir": "Buat Direktori",
+        "workspace.rename": "Ubah Nama atau Pindah Berkas",
+        "workspace.delete": "Hapus Berkas atau Direktori",
+        "workspace.read_binary": "Baca Berkas Biner",
+        "workspace.write_binary": "Tulis Berkas Biner",
         "pdf.index": "Indeks PDF",
         "pdf.search": "Cari dalam PDF",
         "pdf.read_page": "Baca Halaman PDF",
@@ -57,6 +269,7 @@
         "artifact.rename": "Ubah Nama Artefak",
         "artifact.pin": "Sematkan Artefak",
         "artifact.delete": "Hapus Artefak",
+        "artifact.preview_info": "Ambil Info Pratinjau Artefak",
         "workspace.stage_blob": "Siapkan Berkas Lampiran"
       }
     }
@@ -65,6 +278,6 @@
     "binary": "plugin-workspace",
     "waist2": "monoharness.body.v1",
     "protocol_version": "1.0",
-    "capabilities": ["workspace.read", "workspace.write", "workspace.edit", "workspace.grep", "workspace.glob", "workspace.run", "workspace.stage_blob", "pdf.index", "pdf.search", "pdf.read_page", "pdf.list", "pdf.delete", "artifact.list", "artifact.get", "artifact.write", "artifact.version", "artifact.rename", "artifact.pin", "artifact.delete"]
+    "capabilities": ["workspace.read", "workspace.write", "workspace.edit", "workspace.grep", "workspace.glob", "workspace.run", "workspace.list_dir", "workspace.mkdir", "workspace.rename", "workspace.delete", "workspace.read_binary", "workspace.write_binary", "workspace.stage_blob", "pdf.index", "pdf.search", "pdf.read_page", "pdf.list", "pdf.delete", "artifact.list", "artifact.get", "artifact.write", "artifact.version", "artifact.rename", "artifact.pin", "artifact.delete", "artifact.preview_info"]
   }
 }

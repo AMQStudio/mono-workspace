@@ -156,4 +156,3 @@ pub fn resolve_state_dir_from_env() -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(load_state_dir_from_env)
 }
-

@@ -28,6 +28,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use monoharness_body_kit::{capability_schema_hash, make_refused_receipt, make_terminal_receipt};
 use monoharness_body_sdk::{
     ActionCancelParams, ActionCancelResult, ActionExecuteParams, ActionExecuteResult, ActionId,
@@ -39,13 +41,14 @@ use monoharness_body_sdk::{
 use regex::Regex;
 use serde_json::{Value, json};
 
-pub use artifacts::{Artifact, ArtifactVersion};
+pub use artifacts::{Artifact, ArtifactBundleFile, ArtifactVersion};
 pub use config::{WorkspaceConfig, is_rbac_enabled_from_env, resolve_state_dir_from_env};
 pub use pdf_body::{PdfBlobResolver, PdfReaderBody};
 pub use pdf_config::PdfReaderConfig;
 use sandbox::{
     SandboxError, check_write_limits, display_relative, effective_quota_bytes, ensure_actor_root,
-    recursive_dir_bytes, resolve_actor_key, resolve_in_sandbox, validate_utf8_text, write_atomic,
+    infer_mime_type, metadata_modified_ms, recursive_dir_bytes, resolve_actor_key,
+    resolve_in_sandbox, validate_utf8_text, write_atomic,
 };
 
 /// Default Waist-2 body identifier for `plugin-workspace`.
@@ -213,7 +216,7 @@ impl WorkspaceBody {
             ),
             (
                 "artifact.write",
-                "Create or update a versioned artifact under .artifacts/<id>.json in the actor's sandbox workspace (enforces path confinement and disk quota). Payload JSON: {\"id\"?: string, \"title\"?: string, \"kind\"?: string, \"content\"?: string, \"mime_type\"?: string, \"soul_id\"?: string, \"place\"?: string}",
+                "Create or update a single-file or multi-file project bundle artifact under .artifacts/<id>.json in the actor's sandbox workspace (enforces path confinement and disk quota). Payload JSON: {\"id\"?: string, \"title\"?: string, \"kind\"?: string, \"content\"?: string, \"mime_type\"?: string, \"bundle_kind\"?: \"single\"|\"project\", \"entry_file\"?: string, \"files\"?: [{\"path\": string, \"content\": string, \"mime\"?: string, \"encoding\"?: \"utf8\"|\"base64\"}], \"workspace_dir\"?: string, \"soul_id\"?: string, \"place\"?: string}",
                 json!({
                     "type": "object",
                     "properties": {
@@ -223,6 +226,22 @@ impl WorkspaceBody {
                         "type": { "type": "string" },
                         "content": { "type": "string" },
                         "mime_type": { "type": "string" },
+                        "bundle_kind": { "type": "string", "enum": ["single", "project"] },
+                        "entry_file": { "type": "string" },
+                        "files": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "path": { "type": "string" },
+                                    "content": { "type": "string" },
+                                    "mime": { "type": "string" },
+                                    "encoding": { "type": "string", "enum": ["utf8", "base64"] }
+                                },
+                                "required": ["path", "content"]
+                            }
+                        },
+                        "workspace_dir": { "type": "string" },
                         "soul_id": { "type": "string" },
                         "place": { "type": "string" },
                         "session_place": { "type": "string" },
@@ -237,6 +256,26 @@ impl WorkspaceBody {
                     ..CapabilityFlags::default()
                 },
                 10u64,
+                false,
+            ),
+            (
+                "artifact.preview_info",
+                "Resolve previewable entrypoint, mime, and bundled assets for sandboxed iframe rendering of an artifact (supports single files and multi-file project bundles). Payload JSON: {\"id\": string, \"version\"?: int}",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string" },
+                        "version": { "type": "integer", "minimum": 1 }
+                    },
+                    "required": ["id"]
+                }),
+                CapabilityFlags {
+                    communicative: false,
+                    identity_changing: false,
+                    irreversible: false,
+                    ..CapabilityFlags::default()
+                },
+                5u64,
                 false,
             ),
             (
@@ -321,7 +360,7 @@ impl WorkspaceBody {
             ),
             (
                 "artifact.version",
-                "Append a new 1-based revision to an existing artifact in .artifacts/<id>.json inside the actor's sandbox workspace (enforces path confinement and disk quota). Payload JSON: {\"id\": string, \"content\": string, \"mime_type\"?: string, \"kind\"?: string, \"title\"?: string}",
+                "Append a new 1-based revision to an existing single-file or multi-file project bundle artifact in .artifacts/<id>.json inside the actor's sandbox workspace. Payload JSON: {\"id\": string, \"content\"?: string, \"files\"?: [...], \"workspace_dir\"?: string, \"entry_file\"?: string, \"mime_type\"?: string, \"kind\"?: string, \"title\"?: string}",
                 json!({
                     "type": "object",
                     "properties": {
@@ -330,9 +369,13 @@ impl WorkspaceBody {
                         "mime_type": { "type": "string" },
                         "kind": { "type": "string" },
                         "type": { "type": "string" },
-                        "title": { "type": "string" }
+                        "title": { "type": "string" },
+                        "bundle_kind": { "type": "string", "enum": ["single", "project"] },
+                        "entry_file": { "type": "string" },
+                        "files": { "type": "array" },
+                        "workspace_dir": { "type": "string" }
                     },
-                    "required": ["id", "content"]
+                    "required": ["id"]
                 }),
                 CapabilityFlags {
                     communicative: false,
@@ -450,6 +493,124 @@ impl WorkspaceBody {
                 false,
             ),
             (
+                "workspace.list_dir",
+                "List files and directories under a relative path inside the actor's sandbox workspace (excludes internal .artifacts/ unless explicitly requested). Payload JSON: {\"path\"?: string, \"include_artifacts\"?: bool}",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "default": "" },
+                        "include_artifacts": { "type": "boolean", "default": false }
+                    }
+                }),
+                CapabilityFlags {
+                    communicative: false,
+                    identity_changing: false,
+                    irreversible: false,
+                    ..CapabilityFlags::default()
+                },
+                10u64,
+                false,
+            ),
+            (
+                "workspace.mkdir",
+                "Create a directory recursively inside the actor's sandbox workspace. Payload JSON: {\"path\": string}",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" }
+                    },
+                    "required": ["path"]
+                }),
+                CapabilityFlags {
+                    communicative: false,
+                    identity_changing: false,
+                    irreversible: false,
+                    ..CapabilityFlags::default()
+                },
+                5u64,
+                false,
+            ),
+            (
+                "workspace.rename",
+                "Rename or move a file or directory safely inside the actor's sandbox workspace. Payload JSON: {\"from\": string, \"to\": string, \"overwrite\"?: bool}",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "from": { "type": "string" },
+                        "to": { "type": "string" },
+                        "overwrite": { "type": "boolean", "default": false }
+                    },
+                    "required": ["from", "to"]
+                }),
+                CapabilityFlags {
+                    communicative: false,
+                    identity_changing: false,
+                    irreversible: false,
+                    ..CapabilityFlags::default()
+                },
+                10u64,
+                false,
+            ),
+            (
+                "workspace.delete",
+                "Delete a file or directory safely inside the actor's sandbox workspace (non-empty directories require recursive: true). Payload JSON: {\"path\": string, \"recursive\"?: bool}",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "recursive": { "type": "boolean", "default": false }
+                    },
+                    "required": ["path"]
+                }),
+                CapabilityFlags {
+                    communicative: false,
+                    identity_changing: false,
+                    irreversible: true,
+                    ..CapabilityFlags::default()
+                },
+                10u64,
+                false,
+            ),
+            (
+                "workspace.read_binary",
+                "Read a binary or text file inside the actor's sandbox workspace as base64 (capped by max_file_bytes). Payload JSON: {\"path\": string}",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" }
+                    },
+                    "required": ["path"]
+                }),
+                CapabilityFlags {
+                    communicative: false,
+                    identity_changing: false,
+                    irreversible: false,
+                    ..CapabilityFlags::default()
+                },
+                15u64,
+                false,
+            ),
+            (
+                "workspace.write_binary",
+                "Write a base64-encoded binary file atomically inside the actor's sandbox workspace (enforces max_file_bytes and disk quota). Payload JSON: {\"path\": string, \"content_base64\": string}",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "content_base64": { "type": "string" }
+                    },
+                    "required": ["path", "content_base64"]
+                }),
+                CapabilityFlags {
+                    communicative: false,
+                    identity_changing: false,
+                    irreversible: false,
+                    ..CapabilityFlags::default()
+                },
+                15u64,
+                false,
+            ),
+            (
                 "workspace.run",
                 "Execute a bounded shell command inside the actor's sandbox workspace (e.g. python3 scripts to generate PDFs/files; pass returned paths to chat.send_media to send files). Payload JSON: {\"command\": string, \"timeout\"?: int, \"cwd\"?: string}",
                 json!({
@@ -545,7 +706,16 @@ impl WorkspaceBody {
                 self.current_timestamp_ms(),
             ),
             "artifact.delete" => artifacts::delete_artifact(&actor_root, payload),
+            "artifact.preview_info" => {
+                artifacts::preview_artifact(&actor_root, payload, self.config.max_file_bytes)
+            }
             "workspace.stage_blob" => self.cap_stage_blob(&actor_root, payload, quota_bytes),
+            "workspace.list_dir" => self.cap_list_dir(&actor_root, payload),
+            "workspace.mkdir" => self.cap_mkdir(&actor_root, payload),
+            "workspace.rename" => self.cap_rename(&actor_root, payload),
+            "workspace.delete" => self.cap_delete(&actor_root, payload),
+            "workspace.read_binary" => self.cap_read_binary(&actor_root, payload),
+            "workspace.write_binary" => self.cap_write_binary(&actor_root, payload, quota_bytes),
             "workspace.read" => self.cap_read(&actor_root, payload),
             "workspace.write" => self.cap_write(&actor_root, payload, quota_bytes),
             "workspace.edit" => self.cap_edit(&actor_root, payload, quota_bytes),
@@ -1102,6 +1272,362 @@ impl WorkspaceBody {
             "sha256": monoharness_body_sdk::sha256_hex(&bytes),
         }))
     }
+
+    fn cap_list_dir(&self, actor_root: &Path, payload: &Value) -> Result<Value, OpError> {
+        let raw_path = payload
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let include_artifacts = payload
+            .get("include_artifacts")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let target = if raw_path.is_empty() || raw_path == "." {
+            actor_root.to_path_buf()
+        } else {
+            resolve_in_sandbox(actor_root, raw_path)?
+        };
+
+        let meta = fs::symlink_metadata(&target).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                SandboxError::NotFound(format!("no such directory: {raw_path}"))
+            } else {
+                SandboxError::Io(format!("failed to stat '{raw_path}': {e}"))
+            }
+        })?;
+        if !meta.is_dir() {
+            return Err(SandboxError::NotDirectory(format!(
+                "path '{raw_path}' is not a directory"
+            ))
+            .into());
+        }
+
+        let rel_dir = display_relative(actor_root, &target);
+        let show_artifacts = include_artifacts
+            || rel_dir == artifacts::ARTIFACTS_DIR_NAME
+            || rel_dir.starts_with(&format!("{}/", artifacts::ARTIFACTS_DIR_NAME));
+
+        let dir_entries = fs::read_dir(&target)
+            .map_err(|e| SandboxError::Io(format!("failed to read directory '{rel_dir}': {e}")))?;
+
+        let mut rows: Vec<(bool, String, Value)> = Vec::new();
+        for entry in dir_entries {
+            let entry = entry.map_err(|e| {
+                SandboxError::Io(format!("failed to iterate directory '{rel_dir}': {e}"))
+            })?;
+            let entry_path = entry.path();
+            let Some(name) = entry_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(ToOwned::to_owned)
+            else {
+                continue;
+            };
+            if !show_artifacts && name == artifacts::ARTIFACTS_DIR_NAME {
+                continue;
+            }
+            let Ok(entry_meta) = fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            if entry_meta.file_type().is_symlink() {
+                continue;
+            }
+            let (is_dir, kind, size_bytes, mime) = if entry_meta.is_dir() {
+                (true, "dir", 0u64, Value::Null)
+            } else if entry_meta.is_file() {
+                (
+                    false,
+                    "file",
+                    entry_meta.len(),
+                    Value::String(infer_mime_type(&name).to_owned()),
+                )
+            } else {
+                continue;
+            };
+            let row = json!({
+                "name": name,
+                "path": display_relative(actor_root, &entry_path),
+                "kind": kind,
+                "size_bytes": size_bytes,
+                "modified_ms": metadata_modified_ms(&entry_meta),
+                "mime": mime,
+            });
+            rows.push((!is_dir, name, row));
+        }
+
+        rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let entries: Vec<Value> = rows.into_iter().map(|(_, _, v)| v).collect();
+        let count = entries.len();
+        Ok(json!({
+            "path": rel_dir,
+            "entries": entries,
+            "count": count,
+        }))
+    }
+
+    fn cap_mkdir(&self, actor_root: &Path, payload: &Value) -> Result<Value, OpError> {
+        let raw_path = required_nonempty_str(payload, "path")?;
+        let target = resolve_in_sandbox(actor_root, raw_path)?;
+        if target == actor_root {
+            return Ok(json!({
+                "ok": true,
+                "path": "",
+                "created": false,
+            }));
+        }
+        let created = match fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                if !meta.is_dir() {
+                    return Err(SandboxError::NotDirectory(format!(
+                        "path '{raw_path}' already exists and is not a directory"
+                    ))
+                    .into());
+                }
+                false
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(&target).map_err(|err| {
+                    SandboxError::Io(format!("failed to create directory '{raw_path}': {err}"))
+                })?;
+                true
+            }
+            Err(e) => {
+                return Err(SandboxError::Io(format!("failed to stat '{raw_path}': {e}")).into());
+            }
+        };
+
+        Ok(json!({
+            "ok": true,
+            "path": display_relative(actor_root, &target),
+            "created": created,
+        }))
+    }
+
+    fn cap_rename(&self, actor_root: &Path, payload: &Value) -> Result<Value, OpError> {
+        let raw_from = required_str_any(payload, &["from", "old_path", "source"])?;
+        let raw_to = required_str_any(payload, &["to", "new_path", "destination"])?;
+        let overwrite = payload
+            .get("overwrite")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let from_target = resolve_in_sandbox(actor_root, raw_from)?;
+        let to_target = resolve_in_sandbox(actor_root, raw_to)?;
+        if from_target == actor_root || to_target == actor_root {
+            return Err(SandboxError::PathOutsideSandbox(
+                "cannot rename or overwrite workspace root".to_owned(),
+            )
+            .into());
+        }
+
+        let from_meta = fs::symlink_metadata(&from_target).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                SandboxError::NotFound(format!("no such path: {raw_from}"))
+            } else {
+                SandboxError::Io(format!("failed to stat '{raw_from}': {e}"))
+            }
+        })?;
+
+        if from_target == to_target {
+            return Ok(json!({
+                "ok": true,
+                "from": display_relative(actor_root, &from_target),
+                "to": display_relative(actor_root, &to_target),
+            }));
+        }
+
+        if from_meta.is_dir() && to_target.starts_with(&from_target) {
+            return Err(OpError::failed(
+                "ERR_INVALID_ARGS",
+                "cannot move a directory into itself",
+            ));
+        }
+
+        if fs::symlink_metadata(&to_target).is_ok() && !overwrite {
+            return Err(OpError::failed(
+                "ERR_ALREADY_EXISTS",
+                format!("destination '{raw_to}' already exists"),
+            ));
+        }
+
+        if let Some(parent) = to_target.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                SandboxError::Io(format!(
+                    "failed to create parent directory for '{raw_to}': {e}"
+                ))
+            })?;
+        }
+
+        fs::rename(&from_target, &to_target).map_err(|e| {
+            SandboxError::Io(format!("failed to rename '{raw_from}' to '{raw_to}': {e}"))
+        })?;
+
+        Ok(json!({
+            "ok": true,
+            "from": display_relative(actor_root, &from_target),
+            "to": display_relative(actor_root, &to_target),
+        }))
+    }
+
+    fn cap_delete(&self, actor_root: &Path, payload: &Value) -> Result<Value, OpError> {
+        let raw_path = required_nonempty_str(payload, "path")?;
+        let recursive = payload
+            .get("recursive")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let target = resolve_in_sandbox(actor_root, raw_path)?;
+        if target == actor_root {
+            return Err(SandboxError::PathOutsideSandbox(
+                "cannot delete workspace root".to_owned(),
+            )
+            .into());
+        }
+
+        let meta = fs::symlink_metadata(&target).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                SandboxError::NotFound(format!("no such path: {raw_path}"))
+            } else {
+                SandboxError::Io(format!("failed to stat '{raw_path}': {e}"))
+            }
+        })?;
+
+        if meta.is_dir() {
+            let is_empty = fs::read_dir(&target)
+                .map_err(|e| SandboxError::Io(format!("failed to inspect '{raw_path}': {e}")))?
+                .next()
+                .is_none();
+            if !is_empty && !recursive {
+                return Err(OpError::failed(
+                    "ERR_DIR_NOT_EMPTY",
+                    format!("directory '{raw_path}' is not empty (pass recursive: true to delete)"),
+                ));
+            }
+            if is_empty {
+                fs::remove_dir(&target).map_err(|e| {
+                    SandboxError::Io(format!("failed to remove directory '{raw_path}': {e}"))
+                })?;
+            } else {
+                fs::remove_dir_all(&target).map_err(|e| {
+                    SandboxError::Io(format!("failed to remove directory tree '{raw_path}': {e}"))
+                })?;
+            }
+        } else {
+            fs::remove_file(&target).map_err(|e| {
+                SandboxError::Io(format!("failed to delete file '{raw_path}': {e}"))
+            })?;
+        }
+
+        Ok(json!({
+            "ok": true,
+            "path": display_relative(actor_root, &target),
+            "deleted": true,
+        }))
+    }
+
+    fn cap_read_binary(&self, actor_root: &Path, payload: &Value) -> Result<Value, OpError> {
+        let raw_path = required_nonempty_str(payload, "path")?;
+        let target = resolve_in_sandbox(actor_root, raw_path)?;
+        let meta = fs::symlink_metadata(&target).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                SandboxError::NotFound(format!("no such file: {raw_path}"))
+            } else {
+                SandboxError::Io(format!("failed to stat '{raw_path}': {e}"))
+            }
+        })?;
+        if meta.is_dir() {
+            return Err(
+                SandboxError::IsDirectory(format!("path '{raw_path}' is a directory")).into(),
+            );
+        }
+        if meta.len() > self.config.max_file_bytes {
+            return Err(SandboxError::FileTooLarge {
+                size: meta.len(),
+                max: self.config.max_file_bytes,
+            }
+            .into());
+        }
+
+        let bytes = fs::read(&target)
+            .map_err(|e| SandboxError::Io(format!("failed to read '{raw_path}': {e}")))?;
+        let rel = display_relative(actor_root, &target);
+        Ok(json!({
+            "path": rel,
+            "size_bytes": bytes.len(),
+            "mime": infer_mime_type(&rel),
+            "encoding": "base64",
+            "content_base64": BASE64_STANDARD.encode(&bytes),
+        }))
+    }
+
+    fn cap_write_binary(
+        &self,
+        actor_root: &Path,
+        payload: &Value,
+        quota_bytes: u64,
+    ) -> Result<Value, OpError> {
+        let raw_path = required_nonempty_str(payload, "path")?;
+        let b64_raw = payload
+            .get("content_base64")
+            .or_else(|| payload.get("bytes_base64"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                OpError::failed("ERR_INVALID_ARGS", "missing string field 'content_base64'")
+            })?;
+
+        let target = resolve_in_sandbox(actor_root, raw_path)?;
+        if target == actor_root {
+            return Err(SandboxError::IsDirectory(
+                "cannot overwrite workspace root directory".to_owned(),
+            )
+            .into());
+        }
+        if let Ok(meta) = fs::symlink_metadata(&target)
+            && meta.is_dir()
+        {
+            return Err(
+                SandboxError::IsDirectory(format!("path '{raw_path}' is a directory")).into(),
+            );
+        }
+
+        let trimmed = b64_raw.trim();
+        let max_encoded_len = self
+            .config
+            .max_file_bytes
+            .saturating_mul(2)
+            .saturating_add(16);
+        if (trimmed.len() as u64) > max_encoded_len {
+            return Err(SandboxError::FileTooLarge {
+                size: (trimmed.len() as u64 * 3) / 4,
+                max: self.config.max_file_bytes,
+            }
+            .into());
+        }
+
+        let bytes = BASE64_STANDARD
+            .decode(trimmed)
+            .map_err(|e| OpError::failed("ERR_INVALID_BASE64", format!("invalid base64: {e}")))?;
+
+        check_write_limits(
+            actor_root,
+            &target,
+            bytes.len() as u64,
+            self.config.max_file_bytes,
+            quota_bytes,
+        )?;
+        write_atomic(&target, &bytes)?;
+
+        let rel = display_relative(actor_root, &target);
+        Ok(json!({
+            "path": rel,
+            "abs_path": target.display().to_string(),
+            "bytes_written": bytes.len(),
+            "mime": infer_mime_type(&rel),
+            "sha256": monoharness_body_sdk::sha256_hex(&bytes),
+        }))
+    }
 }
 
 fn sanitize_upload_filename(raw: &str) -> String {
@@ -1147,25 +1673,9 @@ impl BodyHandler for WorkspaceBody {
     }
 
     fn discover_meta(&self) -> Option<serde_json::Value> {
-        Some(serde_json::json!({
-            "display_name": "Workspace",
-            "capability_labels": {
-                "artifact.list": "List Artifacts",
-                "artifact.get": "Get Artifact",
-                "artifact.write": "Write Artifact",
-                "artifact.version": "Add Artifact Version",
-                "artifact.rename": "Rename Artifact",
-                "artifact.pin": "Pin Artifact",
-                "artifact.delete": "Delete Artifact",
-                "workspace.read": "Read Files",
-                "workspace.write": "Write Files",
-                "workspace.edit": "Edit Files",
-                "workspace.glob": "Find Files",
-                "workspace.grep": "Search Files",
-                "workspace.run": "Run Commands",
-                "workspace.stage_blob": "Stage Attachment Blob"
-            }
-        }))
+        monoharness_body_kit::discover_meta_from_plugin_metadata(include_str!(
+            "../plugin-metadata.json"
+        ))
     }
 
     fn execute(&mut self, params: ActionExecuteParams) -> Result<ActionExecuteResult, Waist2Error> {
@@ -1183,6 +1693,7 @@ impl BodyHandler for WorkspaceBody {
                 | "artifact.rename"
                 | "artifact.pin"
                 | "artifact.delete"
+                | "artifact.preview_info"
                 | "workspace.read"
                 | "workspace.write"
                 | "workspace.edit"
@@ -1190,6 +1701,12 @@ impl BodyHandler for WorkspaceBody {
                 | "workspace.glob"
                 | "workspace.run"
                 | "workspace.stage_blob"
+                | "workspace.list_dir"
+                | "workspace.mkdir"
+                | "workspace.rename"
+                | "workspace.delete"
+                | "workspace.read_binary"
+                | "workspace.write_binary"
         ) {
             return Err(Waist2Error::unknown_capability(&params.capability_id));
         }
@@ -1417,6 +1934,24 @@ pub(crate) fn required_nonempty_str<'a>(
             )
         })?;
     Ok(val)
+}
+
+fn required_str_any<'a>(payload: &'a Value, fields: &[&str]) -> Result<&'a str, OpError> {
+    for field in fields {
+        if let Some(val) = payload
+            .get(*field)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(val);
+        }
+    }
+    let primary = fields.first().copied().unwrap_or("value");
+    Err(OpError::failed(
+        "ERR_INVALID_ARGS",
+        format!("missing or empty string field '{primary}'"),
+    ))
 }
 
 fn validate_glob_pattern(pattern: &str) -> Result<(), OpError> {

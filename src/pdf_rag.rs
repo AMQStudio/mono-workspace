@@ -348,7 +348,8 @@ impl PdfRagIndex {
             .collect();
 
         ranked.sort_by(|&(idx_a, score_a), &(idx_b, score_b)| {
-            cmp_f64_desc(score_a, score_b).then_with(|| cmp_candidate(&candidates[idx_a], &candidates[idx_b]))
+            cmp_f64_desc(score_a, score_b)
+                .then_with(|| cmp_candidate(&candidates[idx_a], &candidates[idx_b]))
         });
         ranked.truncate(k);
 
@@ -834,7 +835,10 @@ fn cmp_f64_desc(a: f64, b: f64) -> Ordering {
     b.partial_cmp(&a).unwrap_or(Ordering::Equal)
 }
 
-fn cmp_candidate(a: &(&IndexedPdfDoc, &IndexedChunk), b: &(&IndexedPdfDoc, &IndexedChunk)) -> Ordering {
+fn cmp_candidate(
+    a: &(&IndexedPdfDoc, &IndexedChunk),
+    b: &(&IndexedPdfDoc, &IndexedChunk),
+) -> Ordering {
     a.1.doc_id
         .cmp(&b.1.doc_id)
         .then_with(|| a.1.page.cmp(&b.1.page))
@@ -1043,7 +1047,8 @@ mod tests {
         }
 
         // Multibyte UTF-8 text must never panic on char boundaries.
-        let utf8_text = "Kopi tubruk Indonesia sangat nikmat — café résumé naïve — 日本語テスト。 ".repeat(4);
+        let utf8_text =
+            "Kopi tubruk Indonesia sangat nikmat — café résumé naïve — 日本語テスト。 ".repeat(4);
         let utf8_chunks = chunk_page_text("doc-utf8", 1, &utf8_text, 40, 10, 0);
         assert!(utf8_chunks.len() >= 2);
     }
@@ -1063,13 +1068,22 @@ mod tests {
         let mut index = PdfRagIndex::load_or_new(None);
         let cfg = PdfReaderConfig::default();
         let res = index
-            .index_bytes(&pdf_bytes, Some("handbook"), Some("Handbook"), "test.pdf", 100, &cfg)
+            .index_bytes(
+                &pdf_bytes,
+                Some("handbook"),
+                Some("Handbook"),
+                "test.pdf",
+                100,
+                &cfg,
+            )
             .unwrap();
         assert_eq!(res.page_count, 3);
         assert_eq!(res.chunk_count, 3);
         assert!(!res.indexed_with_embeddings);
 
-        let hits = index.search("WhatsApp encryption", None, Some(3), &cfg).unwrap();
+        let hits = index
+            .search("WhatsApp encryption", None, Some(3), &cfg)
+            .unwrap();
         assert!(!hits.is_empty());
         assert_eq!(hits[0].page, 2);
         assert_eq!(hits[0].citation, "[handbook p.2]");
