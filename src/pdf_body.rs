@@ -43,9 +43,14 @@ pub const DEFAULT_BODY_ID: &str = "plugin-workspace";
 /// Canonical declared capability place for the merged distribution.
 pub const DEFAULT_PLACE_ID: &str = "cap:workspace";
 
-/// Resolves Gateway `blob_ref` handles into verified PDF bytes (via Waist-2 `blob/get`).
+/// Resolves Gateway `blob_ref` handles into verified bytes (via Waist-2 `blob/get`)
+/// and optionally exports workspace files to Gateway staging (`blob/put`).
 pub trait PdfBlobResolver: Send + Sync {
     fn fetch_blob(&self, blob_ref: &str) -> Result<Vec<u8>, String>;
+
+    fn put_blob(&self, _bytes: &[u8], _content_type: Option<&str>) -> Result<String, String> {
+        Err("Gateway blob/put resolver is not wired in this workspace body".to_owned())
+    }
 }
 
 #[derive(Debug, Deserialize)]

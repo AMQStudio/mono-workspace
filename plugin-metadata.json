@@ -5,6 +5,7 @@
   "fallback": ["requested", "en", "canonical_name"],
   "icon_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6z\"/><path d=\"M8 12h8\"/><path d=\"M8 16h5\"/></svg>",
   "assistant_scope": "all_assistants",
+  "skills_dir": "skills",
   "config_schema": [
     {
       "key": "root",
@@ -275,6 +276,8 @@
         "workspace.glob": "Find Files",
         "workspace.grep": "Search File Contents",
         "workspace.run": "Run Commands",
+        "workspace.bg_status": "Background Command Status",
+        "workspace.bg_kill": "Stop Background Command",
         "workspace.env_info": "Inspect Environment",
         "workspace.list_dir": "List Directory",
         "workspace.mkdir": "Create Directory",
@@ -295,7 +298,8 @@
         "artifact.pin": "Pin Artifact",
         "artifact.delete": "Delete Artifact",
         "artifact.preview_info": "Get Artifact Preview Info",
-        "workspace.stage_blob": "Stage Attachment Blob"
+        "workspace.stage_blob": "Stage Attachment Blob",
+        "workspace.export_blob": "Export Attachment Blob"
       }
     },
     "id": {
@@ -311,6 +315,8 @@
         "workspace.glob": "Cari Berkas",
         "workspace.grep": "Telusuri Isi Berkas",
         "workspace.run": "Jalankan Perintah",
+        "workspace.bg_status": "Status Perintah Latar Belakang",
+        "workspace.bg_kill": "Hentikan Perintah Latar Belakang",
         "workspace.env_info": "Info Lingkungan",
         "workspace.list_dir": "Daftar Direktori",
         "workspace.mkdir": "Buat Direktori",
@@ -331,7 +337,8 @@
         "artifact.pin": "Sematkan Artefak",
         "artifact.delete": "Hapus Artefak",
         "artifact.preview_info": "Ambil Info Pratinjau Artefak",
-        "workspace.stage_blob": "Siapkan Berkas Lampiran"
+        "workspace.stage_blob": "Siapkan Berkas Lampiran",
+        "workspace.export_blob": "Ekspor Berkas Lampiran"
       }
     }
   },
@@ -339,6 +346,96 @@
     "binary": "plugin-workspace",
     "waist2": "monoharness.body.v1",
     "protocol_version": "1.0",
-    "capabilities": ["workspace.read", "workspace.write", "workspace.edit", "workspace.grep", "workspace.glob", "workspace.run", "workspace.env_info", "workspace.list_dir", "workspace.mkdir", "workspace.rename", "workspace.delete", "workspace.read_binary", "workspace.write_binary", "workspace.stage_blob", "pdf.index", "pdf.search", "pdf.read_page", "pdf.list", "pdf.delete", "artifact.list", "artifact.get", "artifact.write", "artifact.version", "artifact.rename", "artifact.pin", "artifact.delete", "artifact.preview_info"]
+    "capabilities": ["workspace.read", "workspace.write", "workspace.edit", "workspace.grep", "workspace.glob", "workspace.run", "workspace.bg_status", "workspace.bg_kill", "workspace.env_info", "workspace.list_dir", "workspace.mkdir", "workspace.rename", "workspace.delete", "workspace.read_binary", "workspace.write_binary", "workspace.stage_blob", "workspace.export_blob", "pdf.index", "pdf.search", "pdf.read_page", "pdf.list", "pdf.delete", "artifact.list", "artifact.get", "artifact.write", "artifact.version", "artifact.rename", "artifact.pin", "artifact.delete", "artifact.preview_info"]
+  },
+  "capability_meta": {
+    "workspace.read": {
+      "activity_label_i18n": { "en": "Reading file", "id": "Membaca berkas" },
+      "completed_label_i18n": { "en": "Read file", "id": "Membaca berkas" }
+    },
+    "workspace.read_binary": {
+      "activity_label_i18n": { "en": "Reading binary file", "id": "Membaca berkas biner" },
+      "completed_label_i18n": { "en": "Read binary file", "id": "Membaca berkas biner" }
+    },
+    "workspace.write": {
+      "activity_label_i18n": { "en": "Writing file", "id": "Menulis berkas" },
+      "completed_label_i18n": { "en": "Wrote file", "id": "Menulis berkas" }
+    },
+    "workspace.write_binary": {
+      "activity_label_i18n": { "en": "Writing binary file", "id": "Menulis berkas biner" },
+      "completed_label_i18n": { "en": "Wrote binary file", "id": "Menulis berkas biner" }
+    },
+    "workspace.edit": {
+      "activity_label_i18n": { "en": "Editing file", "id": "Mengedit berkas" },
+      "completed_label_i18n": { "en": "Edited file", "id": "Mengedit berkas" }
+    },
+    "workspace.run": {
+      "activity_label_i18n": { "en": "Running command", "id": "Menjalankan perintah" },
+      "completed_label_i18n": { "en": "Ran command", "id": "Menjalankan perintah" }
+    },
+    "workspace.bg_status": {
+      "activity_label_i18n": { "en": "Checking background command", "id": "Memeriksa perintah latar" },
+      "completed_label_i18n": { "en": "Checked background command", "id": "Memeriksa perintah latar" }
+    },
+    "workspace.bg_kill": {
+      "activity_label_i18n": { "en": "Stopping background command", "id": "Menghentikan perintah latar" },
+      "completed_label_i18n": { "en": "Stopped background command", "id": "Menghentikan perintah latar" }
+    },
+    "workspace.list_dir": {
+      "activity_label_i18n": { "en": "Listing files", "id": "Melihat isi direktori" },
+      "completed_label_i18n": { "en": "Listed files", "id": "Melihat isi direktori" }
+    },
+    "workspace.glob": {
+      "activity_label_i18n": { "en": "Finding files", "id": "Mencari berkas" },
+      "completed_label_i18n": { "en": "Found files", "id": "Mencari berkas" }
+    },
+    "workspace.grep": {
+      "activity_label_i18n": { "en": "Searching file contents", "id": "Menelusuri isi berkas" },
+      "completed_label_i18n": { "en": "Searched file contents", "id": "Menelusuri isi berkas" }
+    },
+    "workspace.mkdir": {
+      "activity_label_i18n": { "en": "Creating directory", "id": "Membuat direktori" },
+      "completed_label_i18n": { "en": "Created directory", "id": "Membuat direktori" }
+    },
+    "workspace.rename": {
+      "activity_label_i18n": { "en": "Moving file", "id": "Memindahkan berkas" },
+      "completed_label_i18n": { "en": "Moved file", "id": "Memindahkan berkas" }
+    },
+    "workspace.delete": {
+      "activity_label_i18n": { "en": "Deleting file", "id": "Menghapus berkas" },
+      "completed_label_i18n": { "en": "Deleted file", "id": "Menghapus berkas" }
+    },
+    "workspace.env_info": {
+      "activity_label_i18n": { "en": "Inspecting workspace", "id": "Memeriksa workspace" },
+      "completed_label_i18n": { "en": "Inspected workspace", "id": "Memeriksa workspace" }
+    },
+    "workspace.stage_blob": {
+      "activity_label_i18n": { "en": "Staging attachment", "id": "Menyiapkan lampiran" },
+      "completed_label_i18n": { "en": "Staged attachment", "id": "Menyiapkan lampiran" }
+    },
+    "workspace.export_blob": {
+      "activity_label_i18n": { "en": "Exporting attachment", "id": "Mengekspor lampiran" },
+      "completed_label_i18n": { "en": "Exported attachment", "id": "Mengekspor lampiran" }
+    },
+    "pdf.index": {
+      "activity_label_i18n": { "en": "Indexing PDF", "id": "Mengindeks PDF" },
+      "completed_label_i18n": { "en": "Indexed PDF", "id": "Mengindeks PDF" }
+    },
+    "pdf.search": {
+      "activity_label_i18n": { "en": "Searching PDF", "id": "Mencari di PDF" },
+      "completed_label_i18n": { "en": "Searched PDF", "id": "Mencari di PDF" }
+    },
+    "pdf.read_page": {
+      "activity_label_i18n": { "en": "Reading PDF pages", "id": "Membaca halaman PDF" },
+      "completed_label_i18n": { "en": "Read PDF pages", "id": "Membaca halaman PDF" }
+    },
+    "artifact.write": {
+      "activity_label_i18n": { "en": "Saving artifact", "id": "Menyimpan artefak" },
+      "completed_label_i18n": { "en": "Saved artifact", "id": "Menyimpan artefak" }
+    },
+    "artifact.version": {
+      "activity_label_i18n": { "en": "Updating artifact", "id": "Memperbarui artefak" },
+      "completed_label_i18n": { "en": "Updated artifact", "id": "Memperbarui artefak" }
+    }
   }
 }

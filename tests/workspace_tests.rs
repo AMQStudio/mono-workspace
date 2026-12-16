@@ -69,9 +69,12 @@ fn discover_lists_all_capabilities_sorted_with_hashes() {
             "artifact.rename",
             "artifact.version",
             "artifact.write",
+            "workspace.bg_kill",
+            "workspace.bg_status",
             "workspace.delete",
             "workspace.edit",
             "workspace.env_info",
+            "workspace.export_blob",
             "workspace.glob",
             "workspace.grep",
             "workspace.list_dir",
@@ -2395,4 +2398,177 @@ fn mime_detection_across_read_binary_and_artifact_preview_info() {
             "preview_info preview_kind for {filename}"
         );
     }
+}
+
+#[test]
+fn workspace_edit_smart_matching_and_miss_hints() {
+    let tmp = TempDir::new().unwrap();
+    let mut body = WorkspaceBody::default().with_workspace_root(tmp.path());
+
+    // CRLF file with trailing whitespace and straight quotes
+    exec_cap(
+        &mut body,
+        "w-crlf",
+        "workspace.write",
+        "alice",
+        json!({
+            "path": "notes.txt",
+            "text": "line one  \r\nquote: \"hello world\"\r\nline three\r\n"
+        }),
+    );
+
+    // Edit using LF + typographic smart quotes + trimmed trailing space succeeds and preserves CRLF
+    let e_smart = exec_cap(
+        &mut body,
+        "e-smart",
+        "workspace.edit",
+        "alice",
+        json!({
+            "path": "notes.txt",
+            "old": "line one\nquote: \u{201C}hello world\u{201D}",
+            "new": "line one\nquote: \"updated\""
+        }),
+    );
+    assert_eq!(e_smart.receipt.as_ref().unwrap().outcome, ReceiptOutcome::Done);
+    let r_after = exec_cap(
+        &mut body,
+        "r-after",
+        "workspace.read",
+        "alice",
+        json!({ "path": "notes.txt" }),
+    );
+    let text_after = parse_detail(&r_after)["text"].as_str().unwrap().to_owned();
+    assert!(text_after.contains("quote: \"updated\""));
+
+    // Already-applied missHint when repeating same old/new
+    let e_repeat = exec_cap(
+        &mut body,
+        "e-repeat",
+        "workspace.edit",
+        "alice",
+        json!({
+            "path": "notes.txt",
+            "old": "quote: \"hello world\"",
+            "new": "quote: \"updated\""
+        }),
+    );
+    let repeat_receipt = e_repeat.receipt.as_ref().unwrap();
+    assert_eq!(repeat_receipt.outcome, ReceiptOutcome::Failed);
+    assert_eq!(repeat_receipt.reason_code.as_deref(), Some("ERR_EDIT_FAILED"));
+    assert!(
+        repeat_receipt
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("already exists"),
+        "expected already-applied hint: {:?}",
+        repeat_receipt.detail
+    );
+
+    // Closest line hint when neither old nor new matches
+    let e_miss = exec_cap(
+        &mut body,
+        "e-miss",
+        "workspace.edit",
+        "alice",
+        json!({
+            "path": "notes.txt",
+            "old": "quote: \"never existed\"",
+            "new": "quote: \"replacement never existed\""
+        }),
+    );
+    let miss_receipt = e_miss.receipt.as_ref().unwrap();
+    assert_eq!(miss_receipt.outcome, ReceiptOutcome::Failed);
+    assert!(
+        miss_receipt
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("closest match near L2"),
+        "expected closest line hint: {:?}",
+        miss_receipt.detail
+    );
+}
+
+#[test]
+fn workspace_run_bg_status_kill_and_actor_isolation() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = WorkspaceConfig {
+        timeout_secs: 10,
+        max_timeout_secs: 30,
+        ..Default::default()
+    };
+    let mut body = WorkspaceBody::with_config(cfg).with_workspace_root(tmp.path());
+
+    // Start fast-completing bg job and wait via bg_status(wait_ms)
+    let start_fast = exec_cap(
+        &mut body,
+        "bg-fast-start",
+        "workspace.run",
+        "alice",
+        json!({ "command": "echo bg_hello", "bg": true }),
+    );
+    assert_eq!(
+        start_fast.receipt.as_ref().unwrap().outcome,
+        ReceiptOutcome::Done
+    );
+    let start_json = parse_detail(&start_fast);
+    assert_eq!(start_json["bg"], true);
+    assert_eq!(start_json["status"], "running");
+    let fast_id = start_json["job_id"].as_str().unwrap().to_owned();
+
+    let status_fast = exec_cap(
+        &mut body,
+        "bg-fast-wait",
+        "workspace.bg_status",
+        "alice",
+        json!({ "job_id": fast_id, "wait_ms": 2000 }),
+    );
+    let fast_status = parse_detail(&status_fast);
+    assert_eq!(fast_status["status"], "exited");
+    assert_eq!(fast_status["exit_code"], 0);
+    assert!(
+        fast_status["stdout"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("bg_hello")
+    );
+
+    // Start long-running bg job, enforce cross-actor refusal, then kill cleanly
+    let start_long = exec_cap(
+        &mut body,
+        "bg-long-start",
+        "workspace.run",
+        "alice",
+        json!({ "command": "echo alive; sleep 30", "background": true }),
+    );
+    let long_id = parse_detail(&start_long)["job_id"].as_str().unwrap().to_owned();
+
+    let bob_peek = exec_cap(
+        &mut body,
+        "bg-bob",
+        "workspace.bg_status",
+        "bob",
+        json!({ "job_id": long_id }),
+    );
+    assert_eq!(
+        bob_peek.receipt.as_ref().unwrap().outcome,
+        ReceiptOutcome::Refused
+    );
+    assert_eq!(
+        bob_peek.receipt.as_ref().unwrap().reason_code.as_deref(),
+        Some("ERR_BG_JOB_FORBIDDEN")
+    );
+
+    let killed = exec_cap(
+        &mut body,
+        "bg-long-kill",
+        "workspace.bg_kill",
+        "alice",
+        json!({ "job_id": long_id }),
+    );
+    assert_eq!(killed.receipt.as_ref().unwrap().outcome, ReceiptOutcome::Done);
+    let killed_json = parse_detail(&killed);
+    assert_eq!(killed_json["ok"], true);
+    assert_eq!(killed_json["status"], "killed");
 }

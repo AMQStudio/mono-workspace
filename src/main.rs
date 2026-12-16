@@ -15,8 +15,8 @@ use std::thread;
 
 use monoharness_body_kit::PersistentBodyRuntime;
 use monoharness_body_sdk::{
-    BlobGetResult, BodyId, InboundFrame, OutboundBuilder, PlaceId, RpcId, Waist2Response,
-    parse_inbound_line, verify_blob_get,
+    BlobGetResult, BlobPutResult, BodyId, InboundFrame, OutboundBuilder, PlaceId, RpcId,
+    Waist2Response, parse_inbound_line, verify_blob_get,
 };
 use plugin_workspace::{
     PdfBlobResolver, WorkspaceBody, WorkspaceConfig, WorkspacePdfBody, resolve_state_dir_from_env,
@@ -110,6 +110,94 @@ impl PdfBlobResolver for StdioBlobBridge {
             .map(|p| p.0)
             .ok_or_else(|| "blob/get returned no inline bytes".to_owned())
     }
+
+    fn put_blob(&self, bytes: &[u8], content_type: Option<&str>) -> Result<String, String> {
+        let req = {
+            let mut b = self
+                .builder
+                .lock()
+                .map_err(|_| "outbound builder lock poisoned".to_owned())?;
+            b.blob_put(bytes, content_type, None)
+        };
+        let id = req
+            .id
+            .as_ref()
+            .ok_or_else(|| "outbound blob/put missing request id".to_owned())?;
+        let key = rpc_id_key(id);
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut map = self
+                .pending
+                .lock()
+                .map_err(|_| "pending RPC map lock poisoned".to_owned())?;
+            map.insert(key.clone(), tx);
+        }
+
+        let wire =
+            serde_json::to_string(&req).map_err(|e| format!("failed to encode blob/put: {e}"))?;
+        {
+            let mut out = self
+                .stdout
+                .lock()
+                .map_err(|_| "stdout lock poisoned".to_owned())?;
+            if let Err(err) = writeln!(out, "{wire}").and_then(|()| out.flush()) {
+                if let Ok(mut map) = self.pending.lock() {
+                    map.remove(&key);
+                }
+                return Err(format!("failed to write blob/put to stdout: {err}"));
+            }
+        }
+
+        let resp = rx
+            .recv()
+            .map_err(|_| "Gateway closed before replying to blob/put".to_owned())?;
+        if let Some(err) = resp.error {
+            return Err(format!(
+                "Gateway blob/put error [{}]: {}",
+                err.code, err.message
+            ));
+        }
+        let val = resp
+            .result
+            .ok_or_else(|| "Gateway blob/put response missing result".to_owned())?;
+        let res: BlobPutResult =
+            serde_json::from_value(val).map_err(|e| format!("invalid blob/put result: {e}"))?;
+        Ok(res.blob_ref)
+    }
+}
+
+const BUNDLED_SKILLS: &[(&str, &str)] = &[
+    ("docx", include_str!("../skills/docx/SKILL.md")),
+    ("pptx", include_str!("../skills/pptx/SKILL.md")),
+    ("xlsx", include_str!("../skills/xlsx/SKILL.md")),
+    ("pdf", include_str!("../skills/pdf/SKILL.md")),
+    (
+        "frontend-interactive",
+        include_str!("../skills/frontend-interactive/SKILL.md"),
+    ),
+    (
+        "diagrams-and-charts",
+        include_str!("../skills/diagrams-and-charts/SKILL.md"),
+    ),
+    (
+        "audio-video-media",
+        include_str!("../skills/audio-video-media/SKILL.md"),
+    ),
+];
+
+fn sync_bundled_skills(state_dir: &std::path::Path) {
+    let skills_root = state_dir.join("skills");
+    for &(slug, body) in BUNDLED_SKILLS {
+        let dir = skills_root.join(slug);
+        if std::fs::create_dir_all(&dir).is_err() {
+            continue;
+        }
+        let target = dir.join("SKILL.md");
+        if std::fs::read_to_string(&target).is_ok_and(|existing| existing == body) {
+            continue;
+        }
+        let _ = std::fs::write(&target, body);
+    }
 }
 
 fn main() {
@@ -157,6 +245,9 @@ fn main() {
     let pdf_enabled = config.pdf_enabled;
     let pdf_config = config.pdf.clone();
     let state_dir = resolve_state_dir_from_env();
+    if let Some(dir) = state_dir.as_deref() {
+        sync_bundled_skills(dir);
+    }
 
     let workspace = WorkspaceBody::with_config(config)
         .with_body_id(BodyId::new(
@@ -229,5 +320,6 @@ fn main() {
         }
     }
 
+    body.workspace().shutdown_bg_jobs();
     let _ = reader_handle.join();
 }

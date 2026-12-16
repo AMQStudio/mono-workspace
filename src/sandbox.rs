@@ -383,8 +383,18 @@ pub fn validate_utf8_text(bytes: &[u8]) -> Result<&str, SandboxError> {
         .map_err(|_| SandboxError::NotText("file is not UTF-8 text".to_owned()))
 }
 
+/// Transient dependency/cache directory names excluded from `workspace.run` pre-flight
+/// quota checks so on-demand package installs inside a workspace do not falsely block toolchains.
+pub const TRANSIENT_CACHE_DIRS: &[&str] = &["node_modules", ".venv", ".cache", "__pycache__"];
+
 /// Computes total recursive disk usage in bytes under `dir`, skipping symlinks.
 pub fn recursive_dir_bytes(dir: &Path) -> Result<u64, SandboxError> {
+    recursive_dir_bytes_excluding(dir, &[])
+}
+
+/// Computes total recursive disk usage in bytes under `dir`, skipping symlinks and any
+/// directory whose file name matches `excluded_dirs`.
+pub fn recursive_dir_bytes_excluding(dir: &Path, excluded_dirs: &[&str]) -> Result<u64, SandboxError> {
     if !dir.exists() {
         return Ok(0);
     }
@@ -409,6 +419,14 @@ pub fn recursive_dir_bytes(dir: &Path) -> Result<u64, SandboxError> {
                 continue;
             }
             if meta.is_dir() {
+                if !excluded_dirs.is_empty()
+                    && path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|name| excluded_dirs.contains(&name))
+                {
+                    continue;
+                }
                 stack.push(path);
             } else if meta.is_file() {
                 total = total.saturating_add(meta.len());
@@ -432,7 +450,7 @@ pub fn check_write_limits(
             max: max_file_bytes,
         });
     }
-    let current_used = recursive_dir_bytes(canonical_root)?;
+    let current_used = recursive_dir_bytes_excluding(canonical_root, TRANSIENT_CACHE_DIRS)?;
     let existing_len = match fs::symlink_metadata(target) {
         Ok(meta) if meta.is_file() => meta.len(),
         _ => 0,

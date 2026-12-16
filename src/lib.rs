@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 pub mod artifacts;
+mod bg;
 pub mod config;
 pub mod pdf_body;
 pub mod pdf_config;
@@ -49,9 +50,9 @@ pub use config::{
 pub use pdf_body::{PdfBlobResolver, PdfReaderBody};
 pub use pdf_config::PdfReaderConfig;
 use sandbox::{
-    SandboxError, check_write_limits, display_relative, effective_quota_bytes, ensure_actor_root,
-    infer_mime_type, metadata_modified_ms, recursive_dir_bytes, resolve_actor_key,
-    resolve_in_sandbox, validate_utf8_text, write_atomic,
+    SandboxError, TRANSIENT_CACHE_DIRS, check_write_limits, display_relative, effective_quota_bytes,
+    ensure_actor_root, infer_mime_type, metadata_modified_ms, recursive_dir_bytes_excluding,
+    resolve_actor_key, resolve_in_sandbox, validate_utf8_text, write_atomic,
 };
 
 /// Default Waist-2 body identifier for `plugin-workspace`.
@@ -91,6 +92,7 @@ pub struct WorkspaceBody {
     held_actions: HashSet<ActionId>,
     clock_now_ms: u64,
     blob_resolver: Option<Arc<dyn PdfBlobResolver>>,
+    bg_jobs: Arc<bg::BgJobManager>,
 }
 
 impl Default for WorkspaceBody {
@@ -119,7 +121,13 @@ impl WorkspaceBody {
             held_actions: HashSet::new(),
             clock_now_ms: 0,
             blob_resolver: None,
+            bg_jobs: Arc::new(bg::BgJobManager::default()),
         }
+    }
+
+    /// Terminates any running background commands owned by this workspace body.
+    pub fn shutdown_bg_jobs(&self) {
+        self.bg_jobs.shutdown_all();
     }
 
     /// Attaches a Gateway `blob/get` resolver so `workspace.stage_blob` can materialize
@@ -378,6 +386,26 @@ impl WorkspaceBody {
                         "path": { "type": "string" }
                     },
                     "required": ["blob_ref"]
+                }),
+                CapabilityFlags {
+                    communicative: false,
+                    identity_changing: false,
+                    irreversible: false,
+                    ..CapabilityFlags::default()
+                },
+                20u64,
+                false,
+            ),
+            (
+                "workspace.export_blob",
+                "Export an existing sandbox file into Gateway attachment staging (blob/put), enforcing size limits and returning {blob_ref, path, filename, mime, size_bytes}. Payload JSON: {\"path\": string, \"mime\"?: string}",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "mime": { "type": "string" }
+                    },
+                    "required": ["path"]
                 }),
                 CapabilityFlags {
                     communicative: false,
@@ -660,6 +688,44 @@ impl WorkspaceBody {
                 5u64,
                 false,
             ),
+            (
+                "workspace.bg_status",
+                "Inspect status and captured stdout/stderr for a background command started with workspace.run (bg: true), or list all background jobs for this actor when job_id is omitted. Payload JSON: {\"job_id\"?: string, \"wait_ms\"?: int}",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "job_id": { "type": "string" },
+                        "wait_ms": { "type": "integer", "minimum": 0, "maximum": 10000 }
+                    }
+                }),
+                CapabilityFlags {
+                    communicative: false,
+                    identity_changing: false,
+                    irreversible: false,
+                    ..CapabilityFlags::default()
+                },
+                10u64,
+                false,
+            ),
+            (
+                "workspace.bg_kill",
+                "Terminate a running background command started with workspace.run (bg: true) and its process group. Payload JSON: {\"job_id\": string}",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "job_id": { "type": "string" }
+                    },
+                    "required": ["job_id"]
+                }),
+                CapabilityFlags {
+                    communicative: false,
+                    identity_changing: false,
+                    irreversible: true,
+                    ..CapabilityFlags::default()
+                },
+                15u64,
+                false,
+            ),
         ];
 
         let mut descriptors: Vec<CapabilityDescriptor> = specs
@@ -689,7 +755,7 @@ impl WorkspaceBody {
         let default_timeout = self.config.timeout_secs.max(1);
         let max_timeout = self.config.max_timeout_secs.max(default_timeout);
         let run_description = format!(
-            "Execute a bounded shell command inside the actor's sandbox workspace (environment_mode: {}, timeout: {}s default / {}s max; available runtimes: {}). Payload JSON: {{\"command\": string, \"timeout\"?: int, \"cwd\"?: string}}",
+            "Execute a bounded shell command inside the actor's sandbox workspace (environment_mode: {}, timeout: {}s default / {}s max; available runtimes: {}). Pass bg: true for long-running background commands and poll with workspace.bg_status. Payload JSON: {{\"command\": string, \"timeout\"?: int, \"cwd\"?: string, \"bg\"?: bool}}",
             self.config.environment_mode,
             default_timeout,
             max_timeout,
@@ -700,7 +766,9 @@ impl WorkspaceBody {
             "properties": {
                 "command": { "type": "string" },
                 "timeout": { "type": "integer", "minimum": 1 },
-                "cwd": { "type": "string" }
+                "cwd": { "type": "string" },
+                "bg": { "type": "boolean" },
+                "background": { "type": "boolean" }
             },
             "required": ["command"]
         });
@@ -781,6 +849,7 @@ impl WorkspaceBody {
                 artifacts::preview_artifact(&actor_root, payload, self.config.max_file_bytes)
             }
             "workspace.stage_blob" => self.cap_stage_blob(&actor_root, payload, quota_bytes),
+            "workspace.export_blob" => self.cap_export_blob(&actor_root, payload),
             "workspace.list_dir" => self.cap_list_dir(&actor_root, payload),
             "workspace.mkdir" => self.cap_mkdir(&actor_root, payload),
             "workspace.rename" => self.cap_rename(&actor_root, payload),
@@ -793,7 +862,9 @@ impl WorkspaceBody {
             "workspace.grep" => self.cap_grep(&actor_root, payload),
             "workspace.glob" => self.cap_glob(&actor_root, payload),
             "workspace.env_info" => self.cap_env_info(&actor_root, quota_bytes),
-            "workspace.run" => self.cap_run(&actor_root, payload, quota_bytes),
+            "workspace.run" => self.cap_run(&actor_key, &actor_root, payload, quota_bytes),
+            "workspace.bg_status" => self.bg_jobs.status(&actor_key, payload),
+            "workspace.bg_kill" => self.bg_jobs.kill(&actor_key, payload),
             _ => Err(OpError::failed(
                 "ERR_UNKNOWN_CAPABILITY",
                 format!("unknown capability: {cap}"),
@@ -948,25 +1019,7 @@ impl WorkspaceBody {
             .map_err(|e| SandboxError::Io(format!("failed to read '{raw_path}': {e}")))?;
         let text = validate_utf8_text(&bytes)?;
 
-        let matches = text.matches(old).count();
-        if matches == 0 {
-            return Err(OpError::failed(
-                "ERR_EDIT_FAILED",
-                "old text not found in file",
-            ));
-        }
-        if !replace_all && matches != 1 {
-            return Err(OpError::failed(
-                "ERR_EDIT_FAILED",
-                format!("old text is not unique ({matches} matches)"),
-            ));
-        }
-
-        let (updated, replacements) = if replace_all {
-            (text.replace(old, new), matches)
-        } else {
-            (text.replacen(old, new, 1), 1)
-        };
+        let (updated, replacements) = apply_smart_edit(text, old, new, replace_all)?;
 
         let out_bytes = updated.as_bytes();
         check_write_limits(
@@ -1140,7 +1193,7 @@ impl WorkspaceBody {
     }
 
     fn cap_env_info(&self, actor_root: &Path, quota_bytes: u64) -> Result<Value, OpError> {
-        let used_bytes = recursive_dir_bytes(actor_root)?;
+        let used_bytes = recursive_dir_bytes_excluding(actor_root, TRANSIENT_CACHE_DIRS)?;
         let default_timeout = self.config.timeout_secs.max(1);
         let max_timeout = self.config.max_timeout_secs.max(default_timeout);
         let proxy_configured = self.config.passthrough_env.iter().any(|name| {
@@ -1152,6 +1205,19 @@ impl WorkspaceBody {
                 )
                 && std::env::var_os(trimmed).is_some_and(|v| !v.is_empty())
         });
+        let read_env = |key: &str| {
+            std::env::var(key)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        };
+        let node_path = read_env("NODE_PATH");
+        let cache_env = json!({
+            "PNPM_STORE_DIR": read_env("PNPM_STORE_DIR"),
+            "NPM_CONFIG_CACHE": read_env("NPM_CONFIG_CACHE"),
+            "UV_CACHE_DIR": read_env("UV_CACHE_DIR"),
+            "NODE_PATH": node_path,
+        });
         Ok(json!({
             "environment_mode": self.config.environment_mode.as_str(),
             "os": std::env::consts::OS,
@@ -1162,12 +1228,15 @@ impl WorkspaceBody {
             "quota_bytes": quota_bytes,
             "used_bytes": used_bytes,
             "proxy_configured": proxy_configured,
+            "node_path": node_path,
+            "cache_env": cache_env,
             "detected_runtimes": self.detected_runtimes,
         }))
     }
 
     fn cap_run(
         &self,
+        actor_key: &str,
         actor_root: &Path,
         payload: &Value,
         quota_bytes: u64,
@@ -1175,33 +1244,41 @@ impl WorkspaceBody {
         if !self.config.run_enabled {
             return Err(OpError::refused(
                 "ERR_RUN_DISABLED",
-                "workspace.run is disabled by configuration",
+                "workspace.run is disabled by configuration (enable run_enabled in workspace.toml or sandbox runtime policy)",
             ));
         }
 
-        let used = recursive_dir_bytes(actor_root)?;
-        if (self.rbac_enabled && quota_bytes == 0) || used > quota_bytes {
-            return Err(SandboxError::QuotaExceeded {
-                used,
-                quota: quota_bytes,
-            }
-            .into());
-        }
-
-        let command = required_nonempty_str(payload, "command")?;
-        let default_secs = self.config.timeout_secs.max(1);
-        let max_secs = self.config.max_timeout_secs.max(default_secs);
-        let timeout_secs = payload
-            .get("timeout")
-            .and_then(Value::as_u64)
-            .map_or(default_secs, |v| v.clamp(1, max_secs));
-
-        let run_cwd = match payload
+        let (run_cwd, is_tmp_cwd) = match payload
             .get("cwd")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            Some(raw_cwd) if raw_cwd == "/tmp" || raw_cwd.starts_with("/tmp/") => {
+                if raw_cwd.split('/').any(|seg| seg == "..") {
+                    return Err(SandboxError::PathOutsideSandbox(raw_cwd.to_owned()).into());
+                }
+                let tmp_canon = fs::canonicalize("/tmp").map_err(|e| {
+                    SandboxError::Io(format!("failed to resolve /tmp: {e}"))
+                })?;
+                let resolved = fs::canonicalize(raw_cwd).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        SandboxError::NotFound(format!("no such directory: {raw_cwd}"))
+                    } else {
+                        SandboxError::Io(format!("failed to resolve cwd '{raw_cwd}': {e}"))
+                    }
+                })?;
+                if !resolved.starts_with(&tmp_canon) {
+                    return Err(SandboxError::PathOutsideSandbox(raw_cwd.to_owned()).into());
+                }
+                if !resolved.is_dir() {
+                    return Err(SandboxError::NotDirectory(format!(
+                        "cwd '{raw_cwd}' is not a directory"
+                    ))
+                    .into());
+                }
+                (resolved, true)
+            }
             Some(raw_cwd) => {
                 let resolved = resolve_in_sandbox(actor_root, raw_cwd)?;
                 let meta = fs::symlink_metadata(&resolved).map_err(|e| {
@@ -1217,25 +1294,34 @@ impl WorkspaceBody {
                     ))
                     .into());
                 }
-                resolved
+                (resolved, false)
             }
-            None => actor_root.to_path_buf(),
+            None => (actor_root.to_path_buf(), false),
         };
 
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c")
-            .arg(command)
-            .current_dir(&run_cwd)
-            .env_clear()
-            .env("PATH", &self.effective_path)
-            .env("HOME", actor_root)
-            .env("PWD", &run_cwd)
-            .env("LANG", "C.UTF-8")
-            .env("TERM", "dumb")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        let used = recursive_dir_bytes_excluding(actor_root, TRANSIENT_CACHE_DIRS)?;
+        if (self.rbac_enabled && quota_bytes == 0) || (!is_tmp_cwd && used > quota_bytes) {
+            return Err(SandboxError::QuotaExceeded {
+                used,
+                quota: quota_bytes,
+            }
+            .into());
+        }
 
+        let command = required_nonempty_str(payload, "command")?;
+        let bg = payload
+            .get("bg")
+            .or_else(|| payload.get("background"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let default_secs = self.config.timeout_secs.max(1);
+        let max_secs = self.config.max_timeout_secs.max(default_secs);
+        let timeout_secs = payload
+            .get("timeout")
+            .and_then(Value::as_u64)
+            .map_or(default_secs, |v| v.clamp(1, max_secs));
+
+        let mut env_passthrough = Vec::new();
         for var_name in &self.config.passthrough_env {
             let trimmed = var_name.trim();
             if is_blocked_passthrough_env(trimmed)
@@ -1247,21 +1333,58 @@ impl WorkspaceBody {
                 continue;
             }
             if let Some(val) = std::env::var_os(trimmed) {
-                cmd.env(trimmed, val);
+                env_passthrough.push((
+                    trimmed.to_owned(),
+                    val.to_string_lossy().into_owned(),
+                ));
             }
         }
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
+        let cap = self.config.max_output_bytes.max(1);
+        if bg {
+            let rel_cwd = run_cwd.display().to_string();
+            return self.bg_jobs.spawn(bg::BgSpawnSpec {
+                actor_key,
+                command,
+                rel_cwd: &rel_cwd,
+                cwd_abs: &run_cwd,
+                actor_root,
+                effective_path: &self.effective_path,
+                env_passthrough: &env_passthrough,
+                timeout: Duration::from_secs(timeout_secs),
+                max_output_bytes: cap,
+            });
         }
 
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg(command)
+            .current_dir(&run_cwd)
+            .env_clear()
+            .env("PATH", &self.effective_path)
+            .env("HOME", actor_root)
+            .env("PWD", &run_cwd)
+            .env("TMPDIR", "/tmp")
+            .env("XDG_CACHE_HOME", "/tmp/.mono-cache/xdg")
+            .env("NPM_CONFIG_CACHE", "/tmp/.mono-cache/npm")
+            .env("UV_CACHE_DIR", "/tmp/.mono-cache/uv")
+            .env("PIP_CACHE_DIR", "/tmp/.mono-cache/pip")
+            .env("LANG", "C.UTF-8")
+            .env("TERM", "dumb")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(node_path) = std::env::var_os("NODE_PATH").filter(|v| !v.is_empty()) {
+            cmd.env("NODE_PATH", node_path);
+        }
+
+        for (k, v) in &env_passthrough {
+            cmd.env(k, v);
+        }
         let mut child = cmd
             .spawn()
             .map_err(|e| OpError::failed("ERR_RUN_SPAWN", format!("failed to spawn shell: {e}")))?;
 
-        let cap = self.config.max_output_bytes.max(1);
         let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
         let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
         let (done_tx, done_rx) = mpsc::channel::<()>();
@@ -1320,8 +1443,8 @@ impl WorkspaceBody {
             }
         }
 
-        let post_used = recursive_dir_bytes(actor_root)?;
-        if (self.rbac_enabled && quota_bytes == 0) || post_used > quota_bytes {
+        let post_used = recursive_dir_bytes_excluding(actor_root, TRANSIENT_CACHE_DIRS)?;
+        if (self.rbac_enabled && quota_bytes == 0) || (!is_tmp_cwd && post_used > quota_bytes) {
             return Err(SandboxError::QuotaExceeded {
                 used: post_used,
                 quota: quota_bytes,
@@ -1400,6 +1523,63 @@ impl WorkspaceBody {
             "path": display_relative(actor_root, &target),
             "byte_len": bytes.len(),
             "sha256": monoharness_body_sdk::sha256_hex(&bytes),
+        }))
+    }
+
+    fn cap_export_blob(&self, actor_root: &Path, payload: &Value) -> Result<Value, OpError> {
+        const MAX_EXPORT_BLOB_BYTES: u64 = 50 * 1024 * 1024;
+        let raw_path = required_nonempty_str(payload, "path")?;
+        let target = resolve_in_sandbox(actor_root, raw_path)?;
+        let meta = fs::symlink_metadata(&target).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                SandboxError::NotFound(format!("no such file: {raw_path}"))
+            } else {
+                SandboxError::Io(format!("failed to stat '{raw_path}': {e}"))
+            }
+        })?;
+        if meta.is_dir() {
+            return Err(
+                SandboxError::IsDirectory(format!("path '{raw_path}' is a directory")).into(),
+            );
+        }
+        let max_bytes = MAX_EXPORT_BLOB_BYTES.min(self.config.max_file_bytes.max(1));
+        if meta.len() > max_bytes {
+            return Err(SandboxError::FileTooLarge {
+                size: meta.len(),
+                max: max_bytes,
+            }
+            .into());
+        }
+        let resolver = self.blob_resolver.as_ref().ok_or_else(|| {
+            OpError::failed(
+                "ERR_BLOB_UNAVAILABLE",
+                "Gateway blob/put resolver is not wired in this workspace body",
+            )
+        })?;
+        let bytes = fs::read(&target)
+            .map_err(|e| SandboxError::Io(format!("failed to read '{raw_path}': {e}")))?;
+        let rel_path = display_relative(actor_root, &target);
+        let mime = payload
+            .get("mime")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| infer_mime_type(&rel_path).to_owned());
+        let blob_ref = resolver
+            .put_blob(&bytes, Some(&mime))
+            .map_err(|detail| OpError::failed("ERR_BLOB_EXPORT", detail))?;
+        let filename = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_owned();
+        Ok(json!({
+            "blob_ref": blob_ref,
+            "path": rel_path,
+            "filename": filename,
+            "mime": mime,
+            "size_bytes": bytes.len(),
         }))
     }
 
@@ -1791,6 +1971,194 @@ fn sanitize_upload_filename(raw: &str) -> String {
     cleaned
 }
 
+fn normalize_typographic_line(line: &str) -> String {
+    line.trim_end()
+        .chars()
+        .map(|ch| match ch {
+            '\u{2018}' | '\u{2019}' => '\'',
+            '\u{201C}' | '\u{201D}' => '"',
+            '\u{2013}' | '\u{2014}' | '\u{2212}' => '-',
+            '\u{00A0}' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
+fn file_uses_crlf_only(text: &str) -> bool {
+    let crlf_count = text.matches("\r\n").count();
+    let lf_count = text.matches('\n').count();
+    crlf_count > 0 && crlf_count == lf_count
+}
+
+fn split_line_spans(text: &str) -> Vec<(usize, usize, &str)> {
+    let mut spans = Vec::new();
+    let mut start = 0usize;
+    let bytes = text.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'\n' {
+            let line_end = if idx > start && bytes[idx - 1] == b'\r' {
+                idx - 1
+            } else {
+                idx
+            };
+            spans.push((start, line_end, &text[start..line_end]));
+            start = idx + 1;
+        }
+        idx += 1;
+    }
+    if start < bytes.len() || text.ends_with('\n') {
+        spans.push((start, bytes.len(), &text[start..]));
+    }
+    spans
+}
+
+fn splice_byte_ranges(text: &str, ranges: &[(usize, usize)], replacement: &str) -> String {
+    let mut out = String::with_capacity(text.len() + replacement.len() * ranges.len());
+    let mut cursor = 0usize;
+    for &(start, end) in ranges {
+        out.push_str(&text[cursor..start]);
+        out.push_str(replacement);
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn apply_smart_edit(
+    text: &str,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+) -> Result<(String, usize), OpError> {
+    let exact_matches = text.matches(old).count();
+    if exact_matches > 0 {
+        if !replace_all && exact_matches != 1 {
+            return Err(OpError::failed(
+                "ERR_EDIT_FAILED",
+                format!("old text is not unique ({exact_matches} matches)"),
+            ));
+        }
+        return Ok(if replace_all {
+            (text.replace(old, new), exact_matches)
+        } else {
+            (text.replacen(old, new, 1), 1)
+        });
+    }
+
+    let crlf_only = file_uses_crlf_only(text);
+    let norm_text = text.replace("\r\n", "\n");
+    let norm_old = old.replace("\r\n", "\n");
+    let norm_new = new.replace("\r\n", "\n");
+    let eol_matches = norm_text.matches(&norm_old).count();
+    if eol_matches > 0 {
+        if !replace_all && eol_matches != 1 {
+            return Err(OpError::failed(
+                "ERR_EDIT_FAILED",
+                format!("old text is not unique ({eol_matches} matches)"),
+            ));
+        }
+        let replaced = if replace_all {
+            norm_text.replace(&norm_old, &norm_new)
+        } else {
+            norm_text.replacen(&norm_old, &norm_new, 1)
+        };
+        let restored = if crlf_only {
+            replaced.replace('\n', "\r\n")
+        } else {
+            replaced
+        };
+        return Ok((restored, eol_matches));
+    }
+
+    // Line-trimmed & typographic-quote/dash fallback (inspired by OpenCode matchView).
+    let old_lines: Vec<String> = norm_old
+        .split('\n')
+        .map(normalize_typographic_line)
+        .collect();
+    if !old_lines.is_empty() && !(old_lines.len() == 1 && old_lines[0].is_empty()) {
+        let file_lines = split_line_spans(text);
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut i = 0usize;
+        while i + old_lines.len() <= file_lines.len() {
+            let matches_window = old_lines
+                .iter()
+                .enumerate()
+                .all(|(off, needle)| normalize_typographic_line(file_lines[i + off].2) == *needle);
+            if matches_window {
+                let start = file_lines[i].0;
+                let end = file_lines[i + old_lines.len() - 1].1;
+                ranges.push((start, end));
+                i += old_lines.len();
+            } else {
+                i += 1;
+            }
+        }
+        if !ranges.is_empty() {
+            if !replace_all && ranges.len() != 1 {
+                return Err(OpError::failed(
+                    "ERR_EDIT_FAILED",
+                    format!("old text is not unique ({} matches)", ranges.len()),
+                ));
+            }
+            let effective_new = if crlf_only {
+                norm_new.replace('\n', "\r\n")
+            } else {
+                norm_new.clone()
+            };
+            let count = ranges.len();
+            return Ok((splice_byte_ranges(text, &ranges, &effective_new), count));
+        }
+    }
+
+    Err(OpError::failed(
+        "ERR_EDIT_FAILED",
+        build_edit_miss_hint(text, old, new),
+    ))
+}
+
+fn build_edit_miss_hint(text: &str, old: &str, new: &str) -> String {
+    let trimmed_new = new.trim();
+    if !trimmed_new.is_empty()
+        && text.contains(trimmed_new)
+        && trimmed_new != old.trim()
+    {
+        return "old text not found in file; hint: replacement 'new' text already exists in the file (edit may already be applied)".to_owned();
+    }
+
+    let first_old = old
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or(old.trim());
+    let needle_tokens: HashSet<String> = first_old
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|tok| tok.len() >= 2)
+        .map(|tok| tok.to_ascii_lowercase())
+        .collect();
+
+    let mut best: Option<(usize, usize, &str)> = None;
+    if !needle_tokens.is_empty() {
+        for (idx, line) in text.lines().enumerate() {
+            let lower = line.to_ascii_lowercase();
+            let score = needle_tokens
+                .iter()
+                .filter(|tok| lower.contains(tok.as_str()))
+                .count();
+            if score > 0 && best.is_none_or(|(_, best_score, _)| score > best_score) {
+                best = Some((idx + 1, score, line.trim()));
+            }
+        }
+    }
+
+    if let Some((line_no, _, preview)) = best {
+        let clipped: String = preview.chars().take(120).collect();
+        return format!("old text not found in file; closest match near L{line_no}: {clipped}");
+    }
+
+    "old text not found in file".to_owned()
+}
+
 impl BodyHandler for WorkspaceBody {
     fn discover(&mut self, params: BodyDiscoverParams) -> Result<BodyDiscoverResult, Waist2Error> {
         let capabilities = self.capability_descriptors();
@@ -1831,7 +2199,10 @@ impl BodyHandler for WorkspaceBody {
                 | "workspace.glob"
                 | "workspace.env_info"
                 | "workspace.run"
+                | "workspace.bg_status"
+                | "workspace.bg_kill"
                 | "workspace.stage_blob"
+                | "workspace.export_blob"
                 | "workspace.list_dir"
                 | "workspace.mkdir"
                 | "workspace.rename"
@@ -2249,15 +2620,17 @@ fn find_on_path(bin_name: &str, effective_path: &str) -> Option<PathBuf> {
 }
 
 fn probe_runtime_version(bin_path: &Path, args: &[&str], effective_path: &str) -> Option<String> {
-    let mut child = Command::new(bin_path)
-        .args(args)
+    let mut cmd = Command::new(bin_path);
+    cmd.args(args)
         .env_clear()
         .env("PATH", effective_path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::piped());
+    if let Some(node_path) = std::env::var_os("NODE_PATH").filter(|v| !v.is_empty()) {
+        cmd.env("NODE_PATH", node_path);
+    }
+    let mut child = cmd.spawn().ok()?;
 
     let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
     let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -2331,10 +2704,15 @@ fn probe_runtimes(effective_path: &str) -> Vec<DetectedRuntime> {
     const SPECS: &[(&[&str], &[&str])] = &[
         (&["node"], &["--version"]),
         (&["npm"], &["--version"]),
+        (&["npx"], &["--version"]),
+        (&["pnpm"], &["--version"]),
         (&["python3"], &["--version"]),
+        (&["uv"], &["--version"]),
+        (&["uvx"], &["--version"]),
         (&["ffmpeg"], &["-version"]),
-        (&["chromium", "google-chrome"], &["--version"]),
+        (&["ffprobe"], &["-version"]),
         (&["pandoc"], &["--version"]),
+        (&["chromium", "google-chrome"], &["--version"]),
         (&["git"], &["--version"]),
         (&["cargo"], &["--version"]),
         (&["go"], &["version"]),
@@ -2598,5 +2976,72 @@ impl BodyHandler for WorkspacePdfBody {
 
     fn on_percept(&mut self, params: PerceptEmitParams) -> Result<PerceptEmitResult, Waist2Error> {
         self.workspace.on_percept(params)
+    }
+}
+
+#[cfg(test)]
+mod wave3_tests {
+    use super::*;
+    use std::sync::Arc;
+    use tempfile::tempdir;
+
+    struct DummyBlobBridge;
+    impl PdfBlobResolver for DummyBlobBridge {
+        fn fetch_blob(&self, _blob_ref: &str) -> Result<Vec<u8>, String> {
+            Err("not used".to_owned())
+        }
+        fn put_blob(&self, bytes: &[u8], mime_type: Option<&str>) -> Result<String, String> {
+            Ok(format!("blob:{}:{}", bytes.len(), mime_type.unwrap_or("bin")))
+        }
+    }
+
+    #[test]
+    fn probe_runtimes_has_no_hardcoded_npm_package_names() {
+        let probed = probe_runtimes("");
+        assert!(
+            probed.iter().all(|r| r.name != "remotion"),
+            "probe_runtimes must only inspect generic toolchains: {probed:?}"
+        );
+    }
+
+    #[test]
+    fn workspace_run_excludes_transient_cache_dirs_and_supports_export_blob() {
+        let dir = tempdir().unwrap();
+        let cfg = WorkspaceConfig {
+            root: Some(dir.path().display().to_string()),
+            run_enabled: true,
+            default_quota_bytes: 256,
+            ..Default::default()
+        };
+
+        let body = WorkspaceBody::with_config(cfg).with_blob_resolver(Arc::new(DummyBlobBridge));
+        let actor_root = dir.path().join("per_owner");
+        let nm = actor_root.join("node_modules").join("pkg");
+        fs::create_dir_all(&nm).unwrap();
+        // Exceed workspace quota strictly inside transient `node_modules/` cache.
+        fs::write(nm.join("bundle.js"), vec![b'x'; 2048]).unwrap();
+
+        let res = body
+            .cap_run(
+                "per_owner",
+                &actor_root,
+                &json!({ "command": "echo ok" }),
+                256,
+            )
+            .expect("transient node_modules must not fail workspace.run quota pre-flight");
+        assert_eq!(res["exit_code"], 0);
+
+        // Deliverable inside workspace exports cleanly via workspace.export_blob.
+        let pdf_path = actor_root.join("deliverable.pdf");
+        fs::write(&pdf_path, b"%PDF-1.4\nhello").unwrap();
+        let exported = body
+            .cap_export_blob(
+                &actor_root,
+                &json!({ "path": "deliverable.pdf" }),
+            )
+            .expect("export_blob");
+        assert_eq!(exported["mime"], "application/pdf");
+        assert_eq!(exported["filename"], "deliverable.pdf");
+        assert_eq!(exported["blob_ref"], "blob:14:application/pdf");
     }
 }

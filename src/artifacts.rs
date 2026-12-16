@@ -198,6 +198,8 @@ pub struct Artifact {
     pub files: Vec<ArtifactBundleFile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
 }
 
 impl Artifact {
@@ -259,6 +261,7 @@ impl Artifact {
             "entry_file": self.entry_file,
             "files": self.files,
             "workspace_dir": self.workspace_dir,
+            "source_path": self.source_path,
             "preview": self.preview_summary(),
         })
     }
@@ -682,11 +685,36 @@ fn optional_bool(payload: &Value, field: &str) -> Result<Option<bool>, OpError> 
 fn optional_origin(payload: &Value) -> Result<Option<String>, OpError> {
     match optional_nonempty_trimmed(payload, "origin")? {
         None => Ok(None),
-        Some(v) if v == "auto" || v == "manual" => Ok(Some(v)),
+        Some(v) if matches!(v.as_str(), "auto" | "manual" | "saved") => Ok(Some(v)),
         Some(other) => Err(OpError::failed(
             "ERR_INVALID_ARGS",
-            format!("invalid artifact origin '{other}' (expected auto|manual)"),
+            format!("invalid artifact origin '{other}' (expected auto|manual|saved)"),
         )),
+    }
+}
+
+fn infer_kind_from_path_or_mime(path: &str, mime: &str) -> &'static str {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match ext.as_str() {
+        "md" | "markdown" => "markdown",
+        "html" | "htm" => "html",
+        "svg" => "svg",
+        "mmd" | "mermaid" => "mermaid",
+        "pdf" => "pdf",
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "bmp" => "image",
+        "mp3" | "wav" | "ogg" | "m4a" | "flac" | "aac" => "audio",
+        "mp4" | "webm" | "mov" | "m4v" => "video",
+        "docx" | "pptx" | "xlsx" | "xls" | "ods" | "csv" => "document",
+        _ if mime.starts_with("image/") => "image",
+        _ if mime.starts_with("audio/") => "audio",
+        _ if mime.starts_with("video/") => "video",
+        _ if mime == "application/pdf" => "pdf",
+        _ if mime.starts_with("text/") => "code",
+        _ => "file",
     }
 }
 
@@ -1302,16 +1330,77 @@ pub(crate) fn write_artifact(
         }
     };
 
-    let content_opt = optional_raw_str(payload, "content")?.map(ToOwned::to_owned);
+    let mut content_opt = optional_raw_str(payload, "content")?.map(ToOwned::to_owned);
     let title_opt = optional_nonempty_trimmed(payload, "title")?;
-    let mime_opt = optional_nonempty_trimmed(payload, "mime_type")?;
-    let kind_opt =
+    let mut mime_opt = optional_nonempty_trimmed(payload, "mime_type")?;
+    let mut kind_opt =
         optional_nonempty_trimmed(payload, "kind")?.or(optional_nonempty_trimmed(payload, "type")?);
     let soul_opt = optional_nonempty_trimmed(payload, "soul_id")?;
     let place_opt = optional_nonempty_trimmed(payload, "place")?
         .or(optional_nonempty_trimmed(payload, "session_place")?);
     let pinned_opt = optional_bool(payload, "pinned")?;
     let origin_opt = optional_origin(payload)?;
+    let raw_source_path = optional_nonempty_trimmed(payload, "source_path")?
+        .or(optional_nonempty_trimmed(payload, "path")?);
+    let mut source_path_opt: Option<String> = None;
+    let mut source_binary_bundle: Option<(String, ArtifactBundleFile, String)> = None;
+
+    if content_opt.is_none()
+        && payload.get("files").is_none_or(Value::is_null)
+        && payload.get("workspace_dir").is_none_or(Value::is_null)
+        && let Some(ref raw_src) = raw_source_path
+    {
+        let resolved_src = resolve_in_sandbox(actor_root, raw_src)?;
+        let meta = fs::metadata(&resolved_src).map_err(|e| {
+            if e.kind() == ErrorKind::NotFound {
+                SandboxError::NotFound(format!("no such file: {raw_src}"))
+            } else {
+                SandboxError::Io(format!("failed to stat '{raw_src}': {e}"))
+            }
+        })?;
+        if meta.len() > max_file_bytes {
+            return Err(SandboxError::FileTooLarge {
+                size: meta.len(),
+                max: max_file_bytes,
+            }
+            .into());
+        }
+        let bytes = fs::read(&resolved_src)
+            .map_err(|e| SandboxError::Io(format!("failed to read '{raw_src}': {e}")))?;
+        let rel = display_relative(actor_root, &resolved_src);
+        let fname = resolved_src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("deliverable")
+            .to_owned();
+        let inferred_mime = infer_mime_type(&rel).to_owned();
+        if mime_opt.is_none() {
+            mime_opt = Some(inferred_mime.clone());
+        }
+        if kind_opt.is_none() {
+            kind_opt = Some(infer_kind_from_path_or_mime(&rel, &inferred_mime).to_owned());
+        }
+        source_path_opt = Some(rel.clone());
+        match validate_utf8_text(&bytes) {
+            Ok(txt) => {
+                content_opt = Some(txt.to_owned());
+            }
+            Err(_) => {
+                let b64 = BASE64_STANDARD.encode(&bytes);
+                let summary = format!(
+                    "[deliverable: {rel} ({} bytes, {inferred_mime})]",
+                    bytes.len()
+                );
+                let file_entry = ArtifactBundleFile {
+                    path: fname.clone(),
+                    content: b64,
+                    mime: inferred_mime,
+                    encoding: "base64".to_owned(),
+                };
+                source_binary_bundle = Some((fname, file_entry, summary));
+            }
+        }
+    }
 
     let (id, target) = match explicit_id {
         Some(id) => {
@@ -1338,13 +1427,21 @@ pub(crate) fn write_artifact(
     };
 
     let existing_opt = read_existing_artifact(&target, &id, max_file_bytes)?;
-    let bundle = resolve_bundle_inputs(
+    let mut bundle = resolve_bundle_inputs(
         actor_root,
         payload,
         existing_opt.as_ref(),
         max_file_bytes,
         quota_bytes,
     )?;
+    if let Some((fname, file_entry, ref summary)) = source_binary_bundle {
+        bundle.bundle_kind = "project".to_owned();
+        bundle.entry_file = Some(fname);
+        bundle.files = vec![file_entry];
+        if content_opt.is_none() {
+            content_opt = Some(summary.clone());
+        }
+    }
 
     let inferred_entry_kind = if bundle.bundle_kind == "project" {
         infer_kind_from_entry(bundle.entry_file.as_deref()).map(ToOwned::to_owned)
@@ -1434,8 +1531,42 @@ pub(crate) fn write_artifact(
         }
     }
 
+    let metadata_only_update = existing_opt.is_some()
+        && content_opt.is_none()
+        && payload.get("files").is_none_or(Value::is_null)
+        && payload.get("workspace_dir").is_none_or(Value::is_null)
+        && source_path_opt.is_none();
+
     let art = match existing_opt {
+        Some(mut existing) if metadata_only_update => {
+            if let Some(title) = title_opt {
+                existing.title = title;
+            }
+            if let Some(mime) = mime_opt {
+                existing.mime_type = mime;
+            }
+            if let Some(kind) = kind_opt {
+                existing.kind = kind;
+            }
+            if let Some(sid) = soul_opt {
+                existing.soul_id = Some(sid);
+            }
+            if let Some(pl) = place_opt {
+                existing.place = Some(pl);
+            }
+            if let Some(p) = pinned_opt {
+                existing.pinned = p;
+            }
+            if let Some(orig) = origin_opt {
+                existing.origin = orig;
+            }
+            existing.updated_at_ms = now_ms;
+            existing
+        }
         Some(mut existing) => {
+            if source_path_opt.is_some() {
+                existing.source_path = source_path_opt.clone();
+            }
             let mut updated_files = bundle.files;
             let content = match content_opt {
                 Some(c) => {
@@ -1508,6 +1639,7 @@ pub(crate) fn write_artifact(
                 entry_file: bundle.entry_file,
                 files: bundle.files,
                 workspace_dir: bundle.workspace_dir,
+                source_path: source_path_opt,
             }
         }
     };
@@ -1861,6 +1993,7 @@ mod tests {
             entry_file: None,
             files: Vec::new(),
             workspace_dir: None,
+            source_path: None,
         };
         art.normalize_versions();
         assert_eq!(art.versions[0].version, 1);
@@ -2057,5 +2190,63 @@ mod tests {
         let prev = preview_artifact(root, &json!({ "id": "flow" }), max_file).unwrap();
         assert_eq!(prev["preview_kind"], "mermaid");
         assert_eq!(prev["entry_content"], "graph TD; A-->B;");
+    }
+
+    #[test]
+    fn saved_origin_binary_source_path_and_inplace_edit_do_not_duplicate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let max_file = 2 * 1024 * 1024;
+        let quota = 50 * 1024 * 1024;
+
+        let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01];
+        fs::write(root.join("chart.png"), &png_bytes).unwrap();
+
+        let created = write_artifact(
+            root,
+            &json!({
+                "title": "Revenue Chart",
+                "source_path": "chart.png",
+                "origin": "auto",
+                "place": "web:soul"
+            }),
+            max_file,
+            quota,
+            100,
+        )
+        .unwrap();
+        let id = created["id"].as_str().unwrap().to_owned();
+        assert_eq!(created["origin"], "auto");
+        assert_eq!(created["kind"], "image");
+        assert_eq!(created["mime_type"], "image/png");
+        assert_eq!(created["source_path"], "chart.png");
+        assert_eq!(created["files"][0]["encoding"], "base64");
+
+        // Promote auto -> saved without creating a spurious duplicate version or artifact.
+        let promoted = write_artifact(
+            root,
+            &json!({ "id": id, "origin": "saved" }),
+            max_file,
+            quota,
+            200,
+        )
+        .unwrap();
+        assert_eq!(promoted["id"], id);
+        assert_eq!(promoted["origin"], "saved");
+        assert_eq!(promoted["current_version"], 1);
+
+        // In-place content edit increments version cleanly.
+        let edited = write_artifact(
+            root,
+            &json!({ "id": id, "content": "# Updated Chart Note", "kind": "markdown", "origin": "saved" }),
+            max_file,
+            quota,
+            300,
+        )
+        .unwrap();
+        assert_eq!(edited["id"], id);
+        assert_eq!(edited["current_version"], 2);
+        let listed = list_artifacts(root, &json!({}), max_file).unwrap();
+        assert_eq!(listed["artifacts"].as_array().unwrap().len(), 1);
     }
 }
