@@ -8,15 +8,38 @@ tags: ["video", "audio", "ffmpeg", "mp4", "mp3", "media"]
 
 # Audio & Video Media Production
 
-## Workflow
+## Mono workspace mapping
 
-1. **Inspect runtimes & cache paths**:
-   - Call `workspace.env_info` first to see `ffmpeg`, `ffprobe`, `node`, `pnpm`, `python3`, `uv`, `chromium`, `NODE_PATH`, and shared cache env vars.
-   - Install transient rendering dependencies inside `/tmp` (not inside the workspace root deliverables folder) so disk quota stays reserved for output media.
-2. **Long-running renders**:
-   - Use `workspace.run` with `bg: true` for renders/encodes exceeding ~20 seconds, then poll cleanly via `workspace.bg_status` (avoid tight loops; let background progress finish before finalizing).
-3. **Media encoding & verification**:
-   - Encode deliverable videos cleanly as MP4 (`-c:v libx264 -pix_fmt yuv420p -movflags +faststart`, AAC audio if present) and audio as MP3/AAC/WAV with non-zero duration.
-   - Always inspect the finished file with `ffprobe` (duration, resolution, codec, non-zero byte size) before sending!
-4. **Deliver cleanly**:
-   - Save the final deliverable inside the workspace (`deliverables/<name>.mp4` or `.mp3`), and send it using `chat.send_media` (`path` + concise `caption` + `presentation: "dedicated"` for finished videos/tracks).
+- Inspect `workspace.env_info` first (`ffmpeg`, `ffprobe`, `node`, `pnpm`,
+  `python3`, `uv`, shared caches under `/opt/mono-cache`). Install transient
+  renderer deps in `/tmp` only (`pnpm`/`uv`) so quota stays for output media.
+- Renders/encodes routinely exceed 10s: `workspace.run` auto-promotes them
+  to background and returns control immediately. Briefly tell the user via
+  `chat.speak` that rendering continues in the background, keep working or
+  end cleanly — you will be woken with the finished result. Do not poll
+  `workspace.bg_status` in a loop.
+- Final media lives in `deliverables/<name>.mp4|.mp3`; deliver with
+  `chat.send_media` `presentation: "artifact"` (a finished track/video is a
+  durable deliverable). Only tiny inline previews use `"inline"`.
+
+## Encoding standards
+
+- **Video**: MP4 with `-c:v libx264 -pix_fmt yuv420p -movflags +faststart`
+  (browser/streaming-safe), AAC audio when a soundtrack exists, resolution
+  set explicitly (e.g. 1280×720), even dimensions only.
+- **Audio**: MP3 (192k) or AAC for sharing, WAV for editing masters. Normalize
+  loudness when assembling from mixed sources (`loudnorm` two-pass or
+  `dynaudnorm`); fade in/out instead of hard cuts.
+- **Slideshows/renders**: generate frames in `/tmp`, encode at a sane fps,
+  add captions/subtitles (`.srt` sidecar or burned-in only when asked) —
+  never ship a render whose timing/duration you didn't verify.
+- Keep intermediates in `/tmp`; copy only the final master to `deliverables/`.
+
+## Verify before sending (always)
+
+1. `ffprobe` the output: duration > 0, expected resolution/codecs, non-zero
+   byte size, audio stream present when expected.
+2. Spot-check frames (`ffmpeg -ss <t> -frames:v 1`) and audio level when the
+   render is visual/music — a silent or black render must never be delivered
+   as success.
+3. Confirm the exact `deliverables/` path exists; then `chat.send_media`.

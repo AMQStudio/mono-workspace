@@ -15,8 +15,8 @@ use std::thread;
 
 use monoharness_body_kit::PersistentBodyRuntime;
 use monoharness_body_sdk::{
-    BlobGetResult, BlobPutResult, BodyId, InboundFrame, OutboundBuilder, PlaceId, RpcId,
-    Waist2Response, parse_inbound_line, verify_blob_get,
+    ActorId, Audience, BlobGetResult, BlobPutResult, BodyId, InboundFrame, OpaquePayload,
+    OutboundBuilder, PlaceId, RpcId, Time, Waist2Response, parse_inbound_line, verify_blob_get,
 };
 use plugin_workspace::{
     PdfBlobResolver, WorkspaceBody, WorkspaceConfig, WorkspacePdfBody, resolve_state_dir_from_env,
@@ -267,6 +267,77 @@ fn main() {
         Arc::clone(&stdout),
         Arc::clone(&pending),
     ));
+    // Wave 5 reactive wakeup: when a background job (bg:true or 10s-promoted) finishes,
+    // forward a Waist-2 percept/emit to the originating session place so the harness
+    // wakes the LLM in that chat (the gateway retargets via `session_place`).
+    {
+        let emitter_stdout = Arc::clone(&stdout);
+        let emitter_builder = Arc::new(Mutex::new(OutboundBuilder::new("plugin-workspace")));
+        workspace.set_bg_completion_hook(Arc::new(move |payload: Value| {
+            let session_place = payload
+                .get("session_place")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let place = if session_place.is_empty() {
+                payload
+                    .get("place")
+                    .and_then(Value::as_str)
+                    .unwrap_or(plugin_workspace::DEFAULT_PLACE_ID)
+                    .to_owned()
+            } else {
+                session_place
+            };
+            let mut audience_members: Vec<ActorId> = payload
+                .get("audience")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ActorId::new)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if audience_members.is_empty()
+                && let Some(soul_id) = payload
+                    .get("soul_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                audience_members.push(ActorId::new(soul_id));
+            }
+            if audience_members.is_empty() {
+                audience_members.push(ActorId::new("plugin-workspace"));
+            }
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64);
+            let mut builder = match emitter_builder.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            let Ok(req) = builder.percept_emit(
+                ActorId::new("plugin-workspace"),
+                PlaceId::new(&place),
+                Audience::new(audience_members),
+                Time::from_millis(now_ms),
+                OpaquePayload::from_bytes(payload.to_string().as_bytes()),
+            ) else {
+                return;
+            };
+            let Ok(wire) = serde_json::to_string(&req) else {
+                return;
+            };
+            if let Ok(mut out) = emitter_stdout.lock() {
+                let _ = writeln!(out, "{wire}");
+                let _ = out.flush();
+            }
+        }));
+    }
     let mut body = WorkspacePdfBody::from_workspace(workspace, pdf_config, pdf_enabled, state_dir)
         .with_blob_resolver(bridge);
     let mut runtime = PersistentBodyRuntime::new(resolve_state_dir_from_env());

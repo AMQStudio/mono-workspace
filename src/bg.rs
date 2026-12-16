@@ -17,9 +17,11 @@ use serde_json::{Value, json};
 
 use crate::{OpError, spawn_capped_reader, terminate_child_process_group};
 
-const MAX_ACTIVE_OR_RECENT_BG_JOBS: usize = 64;
-const MAX_RUNNING_BG_JOBS: usize = 16;
+const MAX_ACTIVE_OR_RECENT_BG_JOBS: usize = 256;
+const MAX_RUNNING_BG_JOBS: usize = 128;
 const MAX_BG_WAIT_MS: u64 = 10_000;
+/// Tail bytes retained in completion/promotion payloads.
+const TAIL_BYTES: usize = 4096;
 
 #[derive(Debug, Clone)]
 struct BgJobLifecycle {
@@ -36,6 +38,20 @@ struct BgJobEntry {
     cwd: String,
     pid: u32,
     timeout_secs: u64,
+    /// Waist-2 place that owned the originating action (`cap:workspace`).
+    place: String,
+    /// Soul that originated the run, when known.
+    soul_id: String,
+    /// Originating session/conversation place (e.g. `web:<soul>:<session>`), when known.
+    /// Completion percepts are retargeted to this place by the gateway so the harness
+    /// wakes the LLM in the originating chat.
+    session_place: String,
+    /// Audience actor ids captured from the originating action (percept audience).
+    audience: Vec<String>,
+    started_at: Instant,
+    /// Whether finishing this job should emit a `bg_job_completed` percept via the
+    /// completion hook (`bg: true` jobs and 10s-promoted jobs only).
+    notify_on_finish: std::sync::atomic::AtomicBool,
     lifecycle: Arc<Mutex<BgJobLifecycle>>,
     stdout: Arc<Mutex<Vec<u8>>>,
     stderr: Arc<Mutex<Vec<u8>>>,
@@ -48,11 +64,17 @@ struct BgRegistry {
     jobs: BTreeMap<String, Arc<BgJobEntry>>,
 }
 
+/// Callback invoked with a finished background job's completion payload.
+pub(crate) type CompletionHook = Arc<dyn Fn(Value) + Send + Sync>;
+
 /// Manages bounded per-actor background shell jobs for [`crate::WorkspaceBody`].
 #[derive(Default)]
 pub(crate) struct BgJobManager {
     next_id: AtomicU64,
     registry: Mutex<BgRegistry>,
+    /// Invoked with a `bg_job_completed` payload when a notified job finishes.
+    /// Wired by the stdio binary to a Waist-2 `percept/emit` sender; unset in tests.
+    completion_hook: Mutex<Option<CompletionHook>>,
 }
 
 /// Parameters required to launch a background command inside the actor sandbox.
@@ -66,9 +88,80 @@ pub(crate) struct BgSpawnSpec<'a> {
     pub(crate) env_passthrough: &'a [(String, String)],
     pub(crate) timeout: Duration,
     pub(crate) max_output_bytes: usize,
+    pub(crate) place: String,
+    pub(crate) soul_id: String,
+    pub(crate) session_place: String,
+    pub(crate) audience: Vec<String>,
+    pub(crate) notify_on_finish: bool,
 }
 
 impl BgJobManager {
+    /// Registers the hook invoked with a `bg_job_completed` payload when a notified
+    /// job finishes (wired to Waist-2 `percept/emit` by the stdio binary).
+    pub(crate) fn set_completion_hook(&self, hook: CompletionHook) {
+        if let Ok(mut slot) = self.completion_hook.lock() {
+            *slot = Some(hook);
+        }
+    }
+
+    fn completion_hook(&self) -> Option<CompletionHook> {
+        self.completion_hook.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Arms/disarms the completion percept for a still-running job (used when a sync
+    /// run is promoted to background after the auto-bg window elapses).
+    pub(crate) fn set_notify_on_finish(&self, job_id: &str, notify: bool) {
+        let reg = match self.registry.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if let Some(job) = reg.jobs.get(job_id) {
+            job.notify_on_finish
+                .store(notify, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Waits up to `wait` for `job_id` to leave the `running` state, then returns its
+    /// snapshot (still `running` when the window elapsed first).
+    pub(crate) fn wait_for_completion(
+        &self,
+        actor_key: &str,
+        job_id: &str,
+        wait: Duration,
+    ) -> Result<Value, OpError> {
+        let job = self.lookup_actor_job(actor_key, job_id)?;
+        let deadline = Instant::now() + wait;
+        loop {
+            let running = job
+                .lifecycle
+                .lock()
+                .is_ok_and(|st| st.status == "running");
+            if !running || Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        // Grace poll (only when the wait reached the job's own timeout): such a job
+        // is terminating right now (kill + reader drain). Give it a brief moment to
+        // settle into its terminal state so callers report timed_out/exited instead
+        // of a spurious promotion. Genuinely long-running jobs skip the grace and
+        // promote immediately at the wait boundary.
+        if wait >= Duration::from_secs(job.timeout_secs) {
+            let grace_deadline = Instant::now() + Duration::from_millis(500);
+            loop {
+                let running = job
+                    .lifecycle
+                    .lock()
+                    .is_ok_and(|st| st.status == "running");
+                if !running || Instant::now() >= grace_deadline {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        Ok(snapshot_job(&job))
+    }
+
     pub(crate) fn spawn(&self, spec: BgSpawnSpec<'_>) -> Result<Value, OpError> {
         let BgSpawnSpec {
             actor_key,
@@ -80,6 +173,11 @@ impl BgJobManager {
             env_passthrough,
             timeout,
             max_output_bytes,
+            place,
+            soul_id,
+            session_place,
+            audience,
+            notify_on_finish,
         } = spec;
         {
             let reg = self
@@ -173,11 +271,18 @@ impl BgJobManager {
             cwd: rel_cwd.to_owned(),
             pid,
             timeout_secs: timeout.as_secs(),
+            place: place.clone(),
+            soul_id: soul_id.clone(),
+            session_place: session_place.clone(),
+            audience: audience.clone(),
+            started_at: Instant::now(),
+            notify_on_finish: std::sync::atomic::AtomicBool::new(notify_on_finish),
             lifecycle: Arc::clone(&lifecycle),
             stdout: Arc::clone(&stdout_buf),
             stderr: Arc::clone(&stderr_buf),
             kill_tx: Mutex::new(Some(kill_tx)),
         });
+        let completion_hook = self.completion_hook();
 
         {
             let mut reg = self
@@ -243,6 +348,47 @@ impl BgJobManager {
             if let Ok(mut tx_slot) = entry.kill_tx.lock() {
                 *tx_slot = None;
             }
+            // Reactive wakeup (Wave 5): notified jobs (bg:true or 10s-promoted) emit a
+            // bg_job_completed payload so the stdio binary can forward it as a Waist-2
+            // percept to the originating place and the harness wakes the LLM.
+            if entry
+                .notify_on_finish
+                .load(std::sync::atomic::Ordering::SeqCst)
+                && let Some(hook) = &completion_hook
+            {
+                let stdout_tail = tail_text(&entry.stdout);
+                let stderr_tail = tail_text(&entry.stderr);
+                let (status, exit_code, timed_out, duration_ms) = entry
+                    .lifecycle
+                    .lock()
+                    .map(|st| (st.status, st.exit_code, st.timed_out, st.duration_ms))
+                    .unwrap_or(("unknown", None, false, None));
+                let message = format!(
+                    "Background command {} finished (exit_code={}). stdout tail: {} stderr tail: {}",
+                    entry.job_id,
+                    exit_code.map_or_else(|| "unknown".to_owned(), |c| c.to_string()),
+                    stdout_tail.chars().take(400).collect::<String>(),
+                    stderr_tail.chars().take(400).collect::<String>(),
+                );
+                hook(json!({
+                    "kind": "bg_job_completed",
+                    "status": "bg_job_completed",
+                    "job_id": entry.job_id,
+                    "command": entry.command,
+                    "cwd": entry.cwd,
+                    "place": entry.place,
+                    "soul_id": entry.soul_id,
+                    "session_place": entry.session_place,
+                    "audience": entry.audience,
+                    "exit_code": exit_code,
+                    "timed_out": timed_out,
+                    "job_status": status,
+                    "duration_ms": duration_ms,
+                    "stdout_tail": stdout_tail,
+                    "stderr_tail": stderr_tail,
+                    "message": message,
+                }));
+            }
         });
 
         Ok(json!({
@@ -254,6 +400,10 @@ impl BgJobManager {
             "command": command,
             "cwd": rel_cwd,
             "timeout_secs": timeout.as_secs(),
+            "place": place,
+            "soul_id": soul_id,
+            "session_place": session_place,
+            "elapsed_ms": 0,
         }))
     }
 
@@ -406,6 +556,12 @@ fn prune_finished_jobs(reg: &mut BgRegistry) {
     }
 }
 
+fn tail_text(buf: &Mutex<Vec<u8>>) -> String {
+    let bytes = buf.lock().map(|b| b.clone()).unwrap_or_default();
+    let start = bytes.len().saturating_sub(TAIL_BYTES);
+    String::from_utf8_lossy(&bytes[start..]).into_owned()
+}
+
 fn snapshot_job(job: &BgJobEntry) -> Value {
     let st = job
         .lifecycle
@@ -433,6 +589,10 @@ fn snapshot_job(job: &BgJobEntry) -> Value {
         "command": job.command,
         "cwd": job.cwd,
         "timeout_secs": job.timeout_secs,
+        "place": job.place,
+        "soul_id": job.soul_id,
+        "session_place": job.session_place,
+        "elapsed_ms": u64::try_from(job.started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
         "status": st.status,
         "running": st.status == "running",
         "exit_code": st.exit_code,

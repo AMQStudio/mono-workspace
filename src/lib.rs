@@ -130,6 +130,13 @@ impl WorkspaceBody {
         self.bg_jobs.shutdown_all();
     }
 
+    /// Registers the callback invoked when a background job (`bg: true` or promoted
+    /// after the 10s auto-bg window) finishes, with a `bg_job_completed` payload the
+    /// caller forwards as a Waist-2 percept to the originating place.
+    pub fn set_bg_completion_hook(&self, hook: bg::CompletionHook) {
+        self.bg_jobs.set_completion_hook(hook);
+    }
+
     /// Attaches a Gateway `blob/get` resolver so `workspace.stage_blob` can materialize
     /// uploaded non-PDF attachments inside the actor's sandbox directory.
     #[must_use]
@@ -755,7 +762,7 @@ impl WorkspaceBody {
         let default_timeout = self.config.timeout_secs.max(1);
         let max_timeout = self.config.max_timeout_secs.max(default_timeout);
         let run_description = format!(
-            "Execute a bounded shell command inside the actor's sandbox workspace (environment_mode: {}, timeout: {}s default / {}s max; available runtimes: {}). Pass bg: true for long-running background commands and poll with workspace.bg_status. Payload JSON: {{\"command\": string, \"timeout\"?: int, \"cwd\"?: string, \"bg\"?: bool}}",
+            "Execute a bounded shell command inside the actor's sandbox workspace (environment_mode: {}, timeout: {}s default / {}s max; available runtimes: {}). Commands still running after ~10s automatically move to the background (promoted_to_bg) and return control immediately; pass bg: true to background from the start. You will be notified automatically when a background command finishes — do not poll; use workspace.bg_status only when you need the result before continuing. Payload JSON: {{\"command\": string, \"timeout\"?: int, \"cwd\"?: string, \"bg\"?: bool, \"auto_bg_secs\"?: int}}",
             self.config.environment_mode,
             default_timeout,
             max_timeout,
@@ -768,7 +775,8 @@ impl WorkspaceBody {
                 "timeout": { "type": "integer", "minimum": 1 },
                 "cwd": { "type": "string" },
                 "bg": { "type": "boolean" },
-                "background": { "type": "boolean" }
+                "background": { "type": "boolean" },
+                "auto_bg_secs": { "type": "integer", "minimum": 0 }
             },
             "required": ["command"]
         });
@@ -862,7 +870,9 @@ impl WorkspaceBody {
             "workspace.grep" => self.cap_grep(&actor_root, payload),
             "workspace.glob" => self.cap_glob(&actor_root, payload),
             "workspace.env_info" => self.cap_env_info(&actor_root, quota_bytes),
-            "workspace.run" => self.cap_run(&actor_key, &actor_root, payload, quota_bytes),
+            "workspace.run" => {
+                self.cap_run(&actor_key, &actor_root, payload, quota_bytes, audience)
+            }
             "workspace.bg_status" => self.bg_jobs.status(&actor_key, payload),
             "workspace.bg_kill" => self.bg_jobs.kill(&actor_key, payload),
             _ => Err(OpError::failed(
@@ -1240,6 +1250,7 @@ impl WorkspaceBody {
         actor_root: &Path,
         payload: &Value,
         quota_bytes: u64,
+        audience: &Audience,
     ) -> Result<Value, OpError> {
         if !self.config.run_enabled {
             return Err(OpError::refused(
@@ -1299,8 +1310,15 @@ impl WorkspaceBody {
             None => (actor_root.to_path_buf(), false),
         };
 
+        let command = required_nonempty_str(payload, "command")?.to_owned();
         let used = recursive_dir_bytes_excluding(actor_root, TRANSIENT_CACHE_DIRS)?;
-        if (self.rbac_enabled && quota_bytes == 0) || (!is_tmp_cwd && used > quota_bytes) {
+        // Cleanup must remain possible while over quota (a bloated node_modules
+        // must never deadlock the agent out of removing it), so rm-like commands
+        // bypass the pre-flight quota gate; workspace.delete is always allowed.
+        let cleanup_like = command_looks_like_cleanup(&command);
+        if ((self.rbac_enabled && quota_bytes == 0) || (!is_tmp_cwd && used > quota_bytes))
+            && !cleanup_like
+        {
             return Err(SandboxError::QuotaExceeded {
                 used,
                 quota: quota_bytes,
@@ -1308,7 +1326,6 @@ impl WorkspaceBody {
             .into());
         }
 
-        let command = required_nonempty_str(payload, "command")?;
         let bg = payload
             .get("bg")
             .or_else(|| payload.get("background"))
@@ -1320,6 +1337,14 @@ impl WorkspaceBody {
             .get("timeout")
             .and_then(Value::as_u64)
             .map_or(default_secs, |v| v.clamp(1, max_secs));
+        // Wave 5 auto-background: sync runs wait at most this many seconds before the
+        // job is promoted to background and control returns to the model immediately.
+        let auto_bg_secs = payload
+            .get("auto_bg_secs")
+            .or_else(|| payload.get("auto_bg_seconds"))
+            .and_then(Value::as_u64)
+            .unwrap_or(10)
+            .min(timeout_secs);
 
         let mut env_passthrough = Vec::new();
         for var_name in &self.config.passthrough_env {
@@ -1341,110 +1366,68 @@ impl WorkspaceBody {
         }
 
         let cap = self.config.max_output_bytes.max(1);
+        let (soul_id, session_place) = bg_run_origin(payload);
+        let audience_ids: Vec<String> = audience
+            .members
+            .iter()
+            .map(|a| a.as_str().to_owned())
+            .collect();
+        let rel_cwd = run_cwd.display().to_string();
+        let spawned = self.bg_jobs.spawn(bg::BgSpawnSpec {
+            actor_key,
+            command: &command,
+            rel_cwd: &rel_cwd,
+            cwd_abs: &run_cwd,
+            actor_root,
+            effective_path: &self.effective_path,
+            env_passthrough: &env_passthrough,
+            timeout: Duration::from_secs(timeout_secs),
+            max_output_bytes: cap,
+            place: self.place.as_str().to_owned(),
+            soul_id: soul_id.clone(),
+            session_place: session_place.clone(),
+            audience: audience_ids,
+            notify_on_finish: bg,
+        })?;
+        let job_id = spawned
+            .get("job_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
         if bg {
-            let rel_cwd = run_cwd.display().to_string();
-            return self.bg_jobs.spawn(bg::BgSpawnSpec {
-                actor_key,
-                command,
-                rel_cwd: &rel_cwd,
-                cwd_abs: &run_cwd,
-                actor_root,
-                effective_path: &self.effective_path,
-                env_passthrough: &env_passthrough,
-                timeout: Duration::from_secs(timeout_secs),
-                max_output_bytes: cap,
-            });
+            return Ok(spawned);
         }
 
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c")
-            .arg(command)
-            .current_dir(&run_cwd)
-            .env_clear()
-            .env("PATH", &self.effective_path)
-            .env("HOME", actor_root)
-            .env("PWD", &run_cwd)
-            .env("TMPDIR", "/tmp")
-            .env("XDG_CACHE_HOME", "/tmp/.mono-cache/xdg")
-            .env("NPM_CONFIG_CACHE", "/tmp/.mono-cache/npm")
-            .env("UV_CACHE_DIR", "/tmp/.mono-cache/uv")
-            .env("PIP_CACHE_DIR", "/tmp/.mono-cache/pip")
-            .env("LANG", "C.UTF-8")
-            .env("TERM", "dumb")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if let Some(node_path) = std::env::var_os("NODE_PATH").filter(|v| !v.is_empty()) {
-            cmd.env("NODE_PATH", node_path);
-        }
-
-        for (k, v) in &env_passthrough {
-            cmd.env(k, v);
-        }
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| OpError::failed("ERR_RUN_SPAWN", format!("failed to spawn shell: {e}")))?;
-
-        let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let (done_tx, done_rx) = mpsc::channel::<()>();
-
-        if let Some(stdout) = child.stdout.take() {
-            spawn_capped_reader(stdout, Arc::clone(&stdout_buf), cap, done_tx.clone());
-        } else {
-            let _ = done_tx.send(());
-        }
-        if let Some(stderr) = child.stderr.take() {
-            spawn_capped_reader(stderr, Arc::clone(&stderr_buf), cap, done_tx);
-        } else {
-            let _ = done_tx.send(());
-        }
-
-        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-        let mut timed_out = false;
-        let mut exit_code: Option<i32> = None;
-
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    exit_code = status.code();
-                    break;
-                }
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        timed_out = true;
-                        terminate_child_process_group(&mut child);
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(err) => {
-                    terminate_child_process_group(&mut child);
-                    return Err(OpError::failed(
-                        "ERR_RUN_WAIT",
-                        format!("failed while waiting on command: {err}"),
-                    ));
-                }
-            }
-        }
-
-        // Wait briefly for stream readers to hit EOF; bound wait on timeout in case a
-        // grandchild inherited pipe FDs.
-        let drain_budget = if timed_out {
-            Duration::from_millis(50)
-        } else {
-            Duration::from_secs(2)
-        };
-        let drain_deadline = Instant::now() + drain_budget;
-        for _ in 0..2 {
-            let rem = drain_deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() || done_rx.recv_timeout(rem).is_err() {
-                break;
-            }
+        let snapshot = self.bg_jobs.wait_for_completion(
+            actor_key,
+            &job_id,
+            Duration::from_secs(auto_bg_secs),
+        )?;
+        if snapshot.get("running").and_then(Value::as_bool).unwrap_or(false) {
+            self.bg_jobs.set_notify_on_finish(&job_id, true);
+            let stdout_s = snapshot.get("stdout").and_then(Value::as_str).unwrap_or("");
+            let stderr_s = snapshot.get("stderr").and_then(Value::as_str).unwrap_or("");
+            return Ok(json!({
+                "status": "running_in_background",
+                "promoted_to_bg": true,
+                "bg": true,
+                "job_id": job_id,
+                "command": command,
+                "cwd": rel_cwd,
+                "elapsed_ms": snapshot.get("elapsed_ms").cloned().unwrap_or_else(|| json!(auto_bg_secs * 1000)),
+                "stdout_tail": tail_str(stdout_s),
+                "stderr_tail": tail_str(stderr_s),
+                "place": self.place.as_str(),
+                "soul_id": soul_id,
+                "session_place": session_place,
+                "hint": "Command is still running in the background. Briefly tell the user it continues in the background, then keep working or end the turn cleanly. You will be notified automatically when it finishes (bg_job_completed) — do not poll.",
+            }));
         }
 
         let post_used = recursive_dir_bytes_excluding(actor_root, TRANSIENT_CACHE_DIRS)?;
-        if (self.rbac_enabled && quota_bytes == 0) || (!is_tmp_cwd && post_used > quota_bytes) {
+        if ((self.rbac_enabled && quota_bytes == 0) || (!is_tmp_cwd && post_used > quota_bytes))
+            && !cleanup_like
+        {
             return Err(SandboxError::QuotaExceeded {
                 used: post_used,
                 quota: quota_bytes,
@@ -1452,21 +1435,12 @@ impl WorkspaceBody {
             .into());
         }
 
-        let stdout_str = stdout_buf
-            .lock()
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-            .unwrap_or_default();
-        let stderr_str = stderr_buf
-            .lock()
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-            .unwrap_or_default();
-
         Ok(json!({
-            "exit_code": exit_code,
-            "timed_out": timed_out,
-            "cwd": run_cwd.display().to_string(),
-            "stdout": stdout_str,
-            "stderr": stderr_str,
+            "exit_code": snapshot.get("exit_code").cloned().unwrap_or(Value::Null),
+            "timed_out": snapshot.get("timed_out").and_then(Value::as_bool).unwrap_or(false),
+            "cwd": rel_cwd,
+            "stdout": snapshot.get("stdout").cloned().unwrap_or_else(|| json!("")),
+            "stderr": snapshot.get("stderr").cloned().unwrap_or_else(|| json!("")),
         }))
     }
 
@@ -2420,6 +2394,56 @@ impl From<SandboxError> for OpError {
     }
 }
 
+/// Heuristic: shell commands whose purpose is deleting files (`rm`, `shred`,
+/// `truncate`, `find ... -delete`, `unlink`). Cleanup runs stay allowed over quota.
+fn command_looks_like_cleanup(command: &str) -> bool {
+    command.split_whitespace().any(|tok| {
+        matches!(
+            tok.trim_matches(|c| matches!(c, ';' | '&' | '|' | '(' | ')')),
+            "rm" | "shred" | "truncate" | "unlink" | "-delete"
+        )
+    })
+}
+
+/// Derives `(soul_id, session_place)` for a background run from payload fields the
+/// gateway/model may set (`soul_id`, `session_place`, `place`), falling back to the
+/// soul segment of a `web:<soul>:<session>` place.
+fn bg_run_origin(payload: &Value) -> (String, String) {
+    let session_place = payload
+        .get("session_place")
+        .or_else(|| payload.get("place"))
+        .or_else(|| payload.get("_place"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default()
+        .to_owned();
+    let mut soul_id = payload
+        .get("soul_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default()
+        .to_owned();
+    if soul_id.is_empty()
+        && session_place.starts_with("web:")
+        && let Some(seg) = session_place.split(':').nth(1)
+    {
+        soul_id = seg.to_owned();
+    }
+    (soul_id, session_place)
+}
+
+fn tail_str(text: &str) -> String {
+    const TAIL_CHARS: usize = 4096;
+    if text.chars().count() <= TAIL_CHARS {
+        return text.to_owned();
+    }
+    text.chars()
+        .skip(text.chars().count() - TAIL_CHARS)
+        .collect()
+}
+
 pub(crate) fn required_nonempty_str<'a>(
     payload: &'a Value,
     field: &str,
@@ -3005,6 +3029,59 @@ mod wave3_tests {
     }
 
     #[test]
+    fn workspace_run_auto_promotes_to_background_after_window() {
+        let dir = tempdir().unwrap();
+        let cfg = WorkspaceConfig {
+            root: Some(dir.path().display().to_string()),
+            run_enabled: true,
+            ..Default::default()
+        };
+        let body = WorkspaceBody::with_config(cfg);
+        let actor_root = dir.path().join("per_owner");
+        fs::create_dir_all(&actor_root).unwrap();
+        let res = body
+            .cap_run(
+                "per_owner",
+                &actor_root,
+                &json!({ "command": "sleep 3; echo done", "auto_bg_secs": 1, "timeout": 30 }),
+                1_000_000,
+                &Audience::empty(),
+            )
+            .expect("long run must promote to background instead of blocking");
+        assert_eq!(res["promoted_to_bg"], true, "expected promotion payload: {res}");
+        assert_eq!(res["status"], "running_in_background");
+        assert!(res["job_id"].as_str().is_some_and(|s| s.starts_with("bg-")));
+        assert!(res["elapsed_ms"].as_u64().is_some());
+        body.shutdown_bg_jobs();
+    }
+
+    #[test]
+    fn workspace_run_cleanup_allowed_over_quota() {
+        let dir = tempdir().unwrap();
+        let cfg = WorkspaceConfig {
+            root: Some(dir.path().display().to_string()),
+            run_enabled: true,
+            default_quota_bytes: 256,
+            ..Default::default()
+        };
+        let body = WorkspaceBody::with_config(cfg);
+        let actor_root = dir.path().join("per_owner");
+        fs::create_dir_all(&actor_root).unwrap();
+        fs::write(actor_root.join("big.bin"), vec![b'x'; 4096]).unwrap();
+        let res = body
+            .cap_run(
+                "per_owner",
+                &actor_root,
+                &json!({ "command": "rm -f big.bin" }),
+                256,
+                &Audience::empty(),
+            )
+            .expect("rm cleanup must be allowed even while over quota");
+        assert_eq!(res["exit_code"], 0);
+        assert!(!actor_root.join("big.bin").exists());
+    }
+
+    #[test]
     fn workspace_run_excludes_transient_cache_dirs_and_supports_export_blob() {
         let dir = tempdir().unwrap();
         let cfg = WorkspaceConfig {
@@ -3027,6 +3104,7 @@ mod wave3_tests {
                 &actor_root,
                 &json!({ "command": "echo ok" }),
                 256,
+                &Audience::empty(),
             )
             .expect("transient node_modules must not fail workspace.run quota pre-flight");
         assert_eq!(res["exit_code"], 0);
