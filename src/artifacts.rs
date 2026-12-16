@@ -287,6 +287,75 @@ fn classify_preview_kind(entry_or_kind: &str, mime: &str) -> &'static str {
         || lower_mime == "text/markdown"
     {
         "markdown"
+    } else if lower_name.ends_with(".mp4")
+        || lower_name.ends_with(".webm")
+        || lower_name.ends_with(".mov")
+        || lower_name.ends_with(".m4v")
+        || lower_mime.starts_with("video/")
+    {
+        "video"
+    } else if lower_name.ends_with(".mp3")
+        || lower_name.ends_with(".wav")
+        || lower_name.ends_with(".ogg")
+        || lower_name.ends_with(".m4a")
+        || lower_name.ends_with(".flac")
+        || lower_name.ends_with(".aac")
+        || lower_mime.starts_with("audio/")
+    {
+        "audio"
+    } else if lower_name.ends_with(".png")
+        || lower_name.ends_with(".jpg")
+        || lower_name.ends_with(".jpeg")
+        || lower_name.ends_with(".gif")
+        || lower_name.ends_with(".webp")
+        || lower_name.ends_with(".avif")
+        || lower_name.ends_with(".bmp")
+        || lower_name.ends_with(".ico")
+        || (lower_mime.starts_with("image/") && lower_mime != "image/svg+xml")
+    {
+        "image"
+    } else if lower_name.ends_with(".pdf") || lower_mime == "application/pdf" {
+        "pdf"
+    } else if lower_name.ends_with(".csv")
+        || lower_name.ends_with(".tsv")
+        || lower_name.ends_with(".xlsx")
+        || lower_name.ends_with(".xls")
+        || lower_name.ends_with(".ods")
+        || matches!(
+            lower_mime.as_str(),
+            "text/csv"
+                | "text/tab-separated-values"
+                | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                | "application/vnd.ms-excel"
+                | "application/vnd.oasis.opendocument.spreadsheet"
+        )
+    {
+        "spreadsheet"
+    } else if lower_name.ends_with(".docx")
+        || lower_mime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    {
+        "document"
+    } else if lower_name.ends_with(".pptx")
+        || lower_mime == "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+    {
+        "presentation"
+    } else if lower_name.ends_with(".obj")
+        || lower_name.ends_with(".stl")
+        || lower_name.ends_with(".gltf")
+        || lower_name.ends_with(".glb")
+        || matches!(
+            lower_mime.as_str(),
+            "model/obj" | "model/stl" | "model/gltf+json" | "model/gltf-binary"
+        )
+    {
+        "3d"
+    } else if lower_name.ends_with(".json") || lower_mime == "application/json" {
+        "json"
+    } else if lower_name.ends_with(".yaml")
+        || lower_name.ends_with(".yml")
+        || lower_mime == "application/yaml"
+    {
+        "yaml"
     } else {
         "none"
     }
@@ -362,17 +431,34 @@ fn resolve_preview_metadata(
         });
     }
 
-    let preview_kind = classify_preview_kind(kind, mime_type);
-    let entry_mime = if mime_type == "text/plain" && preview_kind != "none" {
+    let base_mime = if (mime_type == "text/plain" || mime_type == "application/octet-stream")
+        && let Some(ef) = entry_file
+    {
+        let inferred = infer_mime_type(ef);
+        if inferred == "application/octet-stream" {
+            mime_type
+        } else {
+            inferred
+        }
+    } else {
+        mime_type
+    };
+    let preview_kind = match entry_file {
+        Some(ef) if kind == "markdown" || base_mime != "text/plain" => {
+            classify_preview_kind(ef, base_mime)
+        }
+        _ => classify_preview_kind(kind, base_mime),
+    };
+    let entry_mime = if base_mime == "text/plain" && preview_kind != "none" {
         match preview_kind {
             "html" => "text/html",
             "svg" => "image/svg+xml",
             "mermaid" => "text/vnd.mermaid",
             "markdown" => "text/markdown",
-            _ => mime_type,
+            _ => base_mime,
         }
     } else {
-        mime_type
+        base_mime
     };
     json!({
         "previewable": preview_kind != "none",
@@ -1389,13 +1475,13 @@ pub(crate) fn write_artifact(
         }
         None => {
             let resolved_mime = mime_opt.clone().unwrap_or_else(|| {
-                if bundle.bundle_kind == "project"
-                    && let Some(ref ef) = bundle.entry_file
-                {
-                    infer_mime_type(ef).to_owned()
-                } else {
-                    default_mime()
+                if let Some(ref ef) = bundle.entry_file {
+                    let inferred = infer_mime_type(ef);
+                    if bundle.bundle_kind == "project" || inferred != "application/octet-stream" {
+                        return inferred.to_owned();
+                    }
                 }
+                default_mime()
             });
             Artifact {
                 id,

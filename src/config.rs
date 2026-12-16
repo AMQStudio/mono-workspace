@@ -34,6 +34,61 @@ pub const DEFAULT_MAX_FILE_BYTES: u64 = 52_428_800;
 /// Default maximum `workspace.run` timeout in seconds.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
 
+/// Default hard upper bound (seconds) on per-call `timeout` in `workspace.run`.
+pub const DEFAULT_MAX_TIMEOUT_SECS: u64 = 300;
+
+/// Execution environment mode reported by `workspace.env_info` and capability descriptions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EnvironmentMode {
+    #[default]
+    Local,
+    Sandbox,
+}
+
+impl EnvironmentMode {
+    /// Returns the canonical lowercase string (`"local"` or `"sandbox"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Sandbox => "sandbox",
+        }
+    }
+}
+
+impl std::fmt::Display for EnvironmentMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Returns `true` if `name` matches a secret environment variable pattern or is
+/// invalid as an environment variable name for `passthrough_env`.
+#[must_use]
+pub fn is_blocked_passthrough_env(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('=')
+        || trimmed.chars().any(|c| c.is_whitespace() || c == '\0')
+    {
+        return true;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "DATABASE_URL" | "PRIVATE_KEY" | "KEY" | "SECRET" | "TOKEN" | "PASSWORD"
+    ) {
+        return true;
+    }
+    for marker in ["_KEY", "_SECRET", "_TOKEN", "_PASSWORD"] {
+        if upper.ends_with(marker) || upper.contains(&format!("{marker}_")) {
+            return true;
+        }
+    }
+    upper.contains("DATABASE_URL") || upper.contains("PRIVATE_KEY")
+}
+
 /// Default maximum stdout/stderr capture size per stream in bytes (64 KiB).
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 65_536;
 
@@ -59,10 +114,14 @@ pub struct WorkspaceConfig {
     pub root: Option<String>,
     pub max_file_bytes: u64,
     pub timeout_secs: u64,
+    pub max_timeout_secs: u64,
     pub max_output_bytes: usize,
     pub default_quota_bytes: u64,
     pub role_quotas: BTreeMap<String, u64>,
     pub run_enabled: bool,
+    pub environment_mode: EnvironmentMode,
+    pub extra_path: Vec<String>,
+    pub passthrough_env: Vec<String>,
     /// Legacy toggle for the merged PDF capabilities (`pdf.*`). Accepted when
     /// parsing existing configs but no longer disables the PDF surface, which
     /// is always disclosed; the default remains `true`.
@@ -78,10 +137,14 @@ impl Default for WorkspaceConfig {
             root: None,
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
+            max_timeout_secs: DEFAULT_MAX_TIMEOUT_SECS,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             default_quota_bytes: DEFAULT_QUOTA_BYTES,
             role_quotas: default_role_quotas(),
             run_enabled: true,
+            environment_mode: EnvironmentMode::Local,
+            extra_path: Vec::new(),
+            passthrough_env: Vec::new(),
             pdf_enabled: true,
             pdf: PdfReaderConfig::default(),
         }
@@ -158,9 +221,37 @@ impl WorkspaceConfig {
         if cfg.timeout_secs == 0 {
             cfg.timeout_secs = 1;
         }
+        if cfg.max_timeout_secs < cfg.timeout_secs {
+            cfg.max_timeout_secs = cfg.timeout_secs;
+        }
         if cfg.max_output_bytes == 0 {
             cfg.max_output_bytes = DEFAULT_MAX_OUTPUT_BYTES;
         }
+        cfg.extra_path = cfg
+            .extra_path
+            .into_iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut cleaned_passthrough = Vec::with_capacity(cfg.passthrough_env.len());
+        for raw_name in cfg.passthrough_env {
+            let trimmed = raw_name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if is_blocked_passthrough_env(trimmed) {
+                return Err(format!(
+                    "passthrough_env rejects secret or invalid env var '{trimmed}'"
+                ));
+            }
+            if !cleaned_passthrough
+                .iter()
+                .any(|existing| existing == trimmed)
+            {
+                cleaned_passthrough.push(trimmed.to_owned());
+            }
+        }
+        cfg.passthrough_env = cleaned_passthrough;
         cfg.pdf
             .validate()
             .map_err(|e| format!("invalid [pdf] section: {e}"))?;
@@ -183,22 +274,32 @@ impl WorkspaceConfig {
         for (role, quota) in &self.role_quotas {
             role_lines.push_str(&format!("{role} = {quota}\n"));
         }
+        let extra_path_toml = format_toml_string_array(&self.extra_path);
+        let passthrough_env_toml = format_toml_string_array(&self.passthrough_env);
         format!(
             "# MonoHarness Workspace plugin configuration (self-managed)\n\
              version = {}\n\n\
              # Optional override for the workspace root directory\n\
              # (defaults to <MONOHARNESS_PLUGIN_STATE_DIR>/workspaces or temp dir)\n\
              {}\n\n\
+             # Execution environment mode (\"local\" or \"sandbox\")\n\
+             environment_mode = {}\n\n\
              # Maximum file size allowed for workspace.read / write / edit / grep (bytes)\n\
              max_file_bytes = {}\n\n\
-             # Maximum command timeout allowed for workspace.run (seconds)\n\
+             # Default command timeout for workspace.run (seconds)\n\
              timeout_secs = {}\n\n\
+             # Maximum per-call timeout allowed for workspace.run (seconds)\n\
+             max_timeout_secs = {}\n\n\
              # Maximum captured stdout/stderr bytes per stream for workspace.run\n\
              max_output_bytes = {}\n\n\
              # Default per-actor recursive directory disk quota when RBAC is inactive (bytes)\n\
              default_quota_bytes = {}\n\n\
              # Enable or disable workspace.run command execution\n\
              run_enabled = {}\n\n\
+             # Additional directories appended to PATH in workspace.run\n\
+             extra_path = {}\n\n\
+             # Explicit allowlist of non-secret env vars forwarded into workspace.run\n\
+             passthrough_env = {}\n\n\
              # Enable or disable the merged PDF capabilities (pdf.*)\n\
              pdf_enabled = {}\n\n\
              # Per-role disk quotas enforced when MONOHARNESS_RBAC_ENABLED=1 (bytes)\n\
@@ -218,11 +319,15 @@ impl WorkspaceConfig {
              bm25_b = {}\n",
             self.version,
             root_line,
+            format_toml_string(self.environment_mode.as_str()),
             self.max_file_bytes,
             self.timeout_secs,
+            self.max_timeout_secs,
             self.max_output_bytes,
             self.default_quota_bytes,
             self.run_enabled,
+            extra_path_toml,
+            passthrough_env_toml,
             self.pdf_enabled,
             role_lines,
             self.pdf.version,
@@ -273,6 +378,14 @@ pub fn is_rbac_enabled_from_env() -> bool {
     env::var(ENV_RBAC_ENABLED).ok().as_deref() == Some("1")
 }
 
+fn format_toml_string_array(items: &[String]) -> String {
+    if items.is_empty() {
+        return "[]".to_owned();
+    }
+    let inner: Vec<String> = items.iter().map(|s| format_toml_string(s)).collect();
+    format!("[{}]", inner.join(", "))
+}
+
 fn format_toml_string(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
@@ -302,10 +415,17 @@ mod tests {
             root: Some("/tmp/ws-test".to_owned()),
             max_file_bytes: 512_000,
             timeout_secs: 30,
+            max_timeout_secs: 240,
             max_output_bytes: 16_384,
             default_quota_bytes: 2_000_000,
             role_quotas: default_role_quotas(),
             run_enabled: false,
+            environment_mode: EnvironmentMode::Sandbox,
+            extra_path: vec![
+                "/opt/tools/bin".to_owned(),
+                "/usr/local/custom/bin".to_owned(),
+            ],
+            passthrough_env: vec!["HTTP_PROXY".to_owned(), "HTTPS_PROXY".to_owned()],
             pdf_enabled: false,
             pdf: PdfReaderConfig::default(),
         };
@@ -313,6 +433,76 @@ mod tests {
         let rendered = cfg.to_toml_string();
         let parsed = WorkspaceConfig::from_toml_str(&rendered).unwrap();
         assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn environment_mode_and_timeout_clamping() {
+        let defaults = WorkspaceConfig::from_toml_str("").unwrap();
+        assert_eq!(defaults.environment_mode, EnvironmentMode::Local);
+        assert_eq!(defaults.max_timeout_secs, DEFAULT_MAX_TIMEOUT_SECS);
+        assert!(defaults.extra_path.is_empty());
+        assert!(defaults.passthrough_env.is_empty());
+
+        let sandbox_cfg = WorkspaceConfig::from_toml_str(
+            "environment_mode = \"sandbox\"\ntimeout_secs = 0\nmax_timeout_secs = 0\n",
+        )
+        .unwrap();
+        assert_eq!(sandbox_cfg.environment_mode, EnvironmentMode::Sandbox);
+        assert_eq!(sandbox_cfg.timeout_secs, 1);
+        assert_eq!(sandbox_cfg.max_timeout_secs, 1);
+
+        let clamped_to_timeout =
+            WorkspaceConfig::from_toml_str("timeout_secs = 420\nmax_timeout_secs = 120\n").unwrap();
+        assert_eq!(clamped_to_timeout.timeout_secs, 420);
+        assert_eq!(clamped_to_timeout.max_timeout_secs, 420);
+    }
+
+    #[test]
+    fn passthrough_env_allows_safe_vars_and_blocks_secrets() {
+        let safe_cfg = WorkspaceConfig::from_toml_str(
+            "extra_path = [\" /opt/bin \", \"\"]\n\
+             passthrough_env = [\"HTTP_PROXY\", \"HTTPS_PROXY\", \"NO_PROXY\", \"REMOTION_CHROME_EXECUTABLE\", \"PUPPETEER_SKIP_DOWNLOAD\"]\n",
+        )
+        .unwrap();
+        assert_eq!(safe_cfg.extra_path, vec!["/opt/bin"]);
+        assert_eq!(
+            safe_cfg.passthrough_env,
+            vec![
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "NO_PROXY",
+                "REMOTION_CHROME_EXECUTABLE",
+                "PUPPETEER_SKIP_DOWNLOAD",
+            ]
+        );
+
+        for secret in [
+            "OPENAI_API_KEY",
+            "API_KEY",
+            "JWT_SECRET",
+            "GITHUB_TOKEN",
+            "DB_PASSWORD",
+            "DATABASE_URL",
+            "PRIVATE_KEY",
+            "SSH_PRIVATE_KEY",
+            "openrouter_api_key",
+            "KEY",
+            "SECRET",
+            "TOKEN",
+            "PASSWORD",
+            "BAD=VAR",
+        ] {
+            assert!(
+                is_blocked_passthrough_env(secret),
+                "expected {secret} to be blocked"
+            );
+            let toml = format!("passthrough_env = [\"{secret}\"]\n");
+            let err = WorkspaceConfig::from_toml_str(&toml).unwrap_err();
+            assert!(
+                err.contains("passthrough_env rejects"),
+                "unexpected error for {secret}: {err}"
+            );
+        }
     }
 
     #[test]

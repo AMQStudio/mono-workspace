@@ -13,7 +13,7 @@ use monoharness_body_sdk::{
     BodyHandler, CapabilityId, OpaquePayload, PlaceId, ReceiptOutcome, Waist2ErrorCode,
     Waist2Headers,
 };
-use plugin_workspace::config::WorkspaceConfig;
+use plugin_workspace::config::{EnvironmentMode, WorkspaceConfig};
 use plugin_workspace::{DEFAULT_PLACE_ID, WorkspaceBody};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -71,6 +71,7 @@ fn discover_lists_all_capabilities_sorted_with_hashes() {
             "artifact.write",
             "workspace.delete",
             "workspace.edit",
+            "workspace.env_info",
             "workspace.glob",
             "workspace.grep",
             "workspace.list_dir",
@@ -95,12 +96,52 @@ fn discover_lists_all_capabilities_sorted_with_hashes() {
         assert!(cap.capability_schema_hash.as_str().starts_with("sha256:"));
         assert_eq!(cap.places, vec![PlaceId::new("cap:workspace")]);
     }
+    for pinned_id in [
+        "workspace.read",
+        "workspace.write",
+        "workspace.list_dir",
+        "workspace.env_info",
+        "workspace.run",
+    ] {
+        let cap = res
+            .capabilities
+            .iter()
+            .find(|c| c.id.as_str() == pinned_id)
+            .unwrap();
+        assert!(
+            cap.flags.pin_static_core,
+            "expected pin_static_core=true on {pinned_id}"
+        );
+    }
     let run_cap = res
         .capabilities
         .iter()
         .find(|c| c.id.as_str() == "workspace.run")
         .unwrap();
     assert!(run_cap.flags.irreversible);
+    assert!(
+        run_cap.description.contains("environment_mode: local"),
+        "expected environment_mode in workspace.run description: {}",
+        run_cap.description
+    );
+
+    let mut disabled_body = WorkspaceBody::with_config(WorkspaceConfig {
+        run_enabled: false,
+        ..Default::default()
+    })
+    .with_workspace_root(tmp.path());
+    let disabled_disc = disabled_body
+        .discover(BodyDiscoverParams {
+            headers: Waist2Headers::new("disc-2"),
+            body_id: None,
+        })
+        .unwrap();
+    let disabled_run = disabled_disc
+        .capabilities
+        .iter()
+        .find(|c| c.id.as_str() == "workspace.run")
+        .unwrap();
+    assert!(!disabled_run.flags.pin_static_core);
 }
 
 #[test]
@@ -1986,4 +2027,372 @@ fn project_bundle_artifacts_inline_workspace_dir_and_preview_info() {
         bad_ws_dir.receipt.as_ref().unwrap().outcome,
         ReceiptOutcome::Refused
     );
+}
+
+#[cfg(unix)]
+fn write_executable_script(dir: &std::path::Path, name: &str, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    let mut perms = fs::metadata(&path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&path, perms).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_env_info_and_dynamic_run_description() {
+    let tmp = TempDir::new().unwrap();
+    let tools_dir = tmp.path().join("tools");
+    fs::create_dir_all(&tools_dir).unwrap();
+    write_executable_script(&tools_dir, "node", "echo 'v22.9.9'");
+    write_executable_script(
+        &tools_dir,
+        "ffmpeg",
+        "echo 'ffmpeg version 7.0.1-static Copyright (c) 2000-2024 the FFmpeg developers'",
+    );
+    write_executable_script(&tools_dir, "pandoc", "echo 'pandoc 3.1.9'");
+
+    let cfg = WorkspaceConfig {
+        environment_mode: EnvironmentMode::Sandbox,
+        timeout_secs: 45,
+        max_timeout_secs: 180,
+        extra_path: vec![tools_dir.display().to_string()],
+        ..Default::default()
+    };
+    let ws_root = tmp.path().join("workspaces");
+    let mut body = WorkspaceBody::with_config(cfg).with_workspace_root(&ws_root);
+
+    let disc = body
+        .discover(BodyDiscoverParams {
+            headers: Waist2Headers::new("disc-env"),
+            body_id: None,
+        })
+        .unwrap();
+    let run_cap = disc
+        .capabilities
+        .iter()
+        .find(|c| c.id.as_str() == "workspace.run")
+        .unwrap();
+    assert!(run_cap.description.contains("environment_mode: sandbox"));
+    assert!(
+        run_cap.description.contains("node ("),
+        "expected node runtime summary in description: {}",
+        run_cap.description
+    );
+    assert!(
+        run_cap.description.contains("ffmpeg ("),
+        "expected ffmpeg runtime summary in description: {}",
+        run_cap.description
+    );
+    assert!(
+        run_cap.description.contains("pandoc ("),
+        "expected pandoc runtime summary in description: {}",
+        run_cap.description
+    );
+
+    let _ = exec_cap(
+        &mut body,
+        "env-w",
+        "workspace.write",
+        "alice",
+        json!({ "path": "hello.txt", "text": "12345" }),
+    );
+    let env_res = exec_cap(&mut body, "env-1", "workspace.env_info", "alice", json!({}));
+    assert_eq!(
+        env_res.receipt.as_ref().unwrap().outcome,
+        ReceiptOutcome::Done
+    );
+    let info = parse_detail(&env_res);
+    assert_eq!(info["environment_mode"], "sandbox");
+    assert_eq!(info["os"], std::env::consts::OS);
+    assert_eq!(info["arch"], std::env::consts::ARCH);
+    assert_eq!(info["run_enabled"], true);
+    assert_eq!(info["timeout_secs"], 45);
+    assert_eq!(info["max_timeout_secs"], 180);
+    assert_eq!(info["quota_bytes"], 104_857_600);
+    assert_eq!(info["used_bytes"], 5);
+    assert_eq!(info["proxy_configured"], false);
+
+    let runtimes = info["detected_runtimes"].as_array().unwrap();
+    for expected_name in ["node", "ffmpeg", "pandoc"] {
+        let rt = runtimes
+            .iter()
+            .find(|r| r["name"] == expected_name)
+            .unwrap_or_else(|| panic!("missing detected runtime {expected_name} in {runtimes:?}"));
+        assert!(!rt["path"].as_str().unwrap_or_default().is_empty());
+        assert!(!rt["version"].as_str().unwrap_or_default().is_empty());
+    }
+    let ffmpeg_rt = runtimes.iter().find(|r| r["name"] == "ffmpeg").unwrap();
+    assert!(!ffmpeg_rt["version"].as_str().unwrap().contains("Copyright"));
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_run_extra_path_passthrough_env_secret_blocking_and_post_quota() {
+    let tmp = TempDir::new().unwrap();
+    let extra_bin = tmp.path().join("extra_bin");
+    fs::create_dir_all(&extra_bin).unwrap();
+    write_executable_script(&extra_bin, "mono-custom-tool", "echo 'tool-ok'");
+
+    // 1. Subprocess test with real env vars: safe passthrough_env + secret blocking + extra_path
+    let cfg_path = tmp.path().join("workspace.toml");
+    let state_dir = tmp.path().join("state");
+    fs::write(
+        &cfg_path,
+        format!(
+            "version = 1\n\
+             environment_mode = \"sandbox\"\n\
+             timeout_secs = 1\n\
+             max_timeout_secs = 5\n\
+             extra_path = [\"{}\"]\n\
+             passthrough_env = [\"HTTP_PROXY\", \"CUSTOM_SAFE_SETTING\"]\n",
+            extra_bin.display()
+        ),
+    )
+    .unwrap();
+
+    let env_info_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "action/execute",
+        "params": {
+            "headers": { "protocol_version": { "major": 1, "minor": 0 }, "idempotency_key": "k-env" },
+            "action_id": "act-env",
+            "capability_id": "workspace.env_info",
+            "places": ["cap:workspace"],
+            "audience": ["per_alice"],
+            "payload": serde_json::to_vec(&json!({})).unwrap()
+        }
+    });
+    let run_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "action/execute",
+        "params": {
+            "headers": { "protocol_version": { "major": 1, "minor": 0 }, "idempotency_key": "k-run" },
+            "action_id": "act-run",
+            "capability_id": "workspace.run",
+            "places": ["cap:workspace"],
+            "audience": ["per_alice"],
+            "payload": serde_json::to_vec(&json!({
+                "command": "mono-custom-tool && printf '%s|%s|%s|%s' \"$HTTP_PROXY\" \"$CUSTOM_SAFE_SETTING\" \"$OPENAI_API_KEY\" \"$DATABASE_URL\"",
+                "timeout": 4
+            })).unwrap()
+        }
+    });
+
+    let bin = env!("CARGO_BIN_EXE_plugin-workspace");
+    let mut child = Command::new(bin)
+        .env("MONOHARNESS_PLUGIN_CONFIG", &cfg_path)
+        .env("MONOHARNESS_PLUGIN_STATE_DIR", &state_dir)
+        .env("HTTP_PROXY", "http://127.0.0.1:4321")
+        .env("CUSTOM_SAFE_SETTING", "enabled")
+        .env("OPENAI_API_KEY", "sk-must-not-leak")
+        .env("DATABASE_URL", "postgres://must-not-leak")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{env_info_req}").unwrap();
+        writeln!(stdin, "{run_req}").unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect();
+    assert_eq!(lines.len(), 2);
+
+    let env_resp: Value = serde_json::from_str(&lines[0]).unwrap();
+    let env_detail: Value =
+        serde_json::from_str(env_resp["result"]["receipt"]["detail"].as_str().unwrap()).unwrap();
+    assert_eq!(env_detail["proxy_configured"], true);
+    assert_eq!(env_detail["timeout_secs"], 1);
+    assert_eq!(env_detail["max_timeout_secs"], 5);
+
+    let run_resp: Value = serde_json::from_str(&lines[1]).unwrap();
+    let run_detail: Value =
+        serde_json::from_str(run_resp["result"]["receipt"]["detail"].as_str().unwrap()).unwrap();
+    assert_eq!(run_detail["exit_code"], 0);
+    assert_eq!(
+        run_detail["stdout"],
+        "tool-ok\nhttp://127.0.0.1:4321|enabled||"
+    );
+
+    // 2. Direct struct construction also blocks secrets and protects HOME/PATH, plus post-run quota check
+    let cfg = WorkspaceConfig {
+        timeout_secs: 1,
+        max_timeout_secs: 4,
+        default_quota_bytes: 32,
+        passthrough_env: vec![
+            "PATH".to_owned(),
+            "HOME".to_owned(),
+            "OPENAI_API_KEY".to_owned(),
+            "JWT_SECRET".to_owned(),
+            "GH_TOKEN".to_owned(),
+            "DB_PASSWORD".to_owned(),
+            "DATABASE_URL".to_owned(),
+            "PRIVATE_KEY".to_owned(),
+        ],
+        ..Default::default()
+    };
+    let mut body = WorkspaceBody::with_config(cfg).with_workspace_root(tmp.path().join("ws2"));
+    let leak_check = exec_cap(
+        &mut body,
+        "run-leak",
+        "workspace.run",
+        "alice",
+        json!({ "command": "printf '%s|%s' \"$OPENAI_API_KEY\" \"$PATH\"" }),
+    );
+    assert_eq!(
+        leak_check.receipt.as_ref().unwrap().outcome,
+        ReceiptOutcome::Done
+    );
+    let leak_detail = parse_detail(&leak_check);
+    let out_str = leak_detail["stdout"].as_str().unwrap();
+    assert!(out_str.starts_with('|'));
+
+    let quota_fail = exec_cap(
+        &mut body,
+        "run-quota",
+        "workspace.run",
+        "alice",
+        json!({ "command": "printf '%064d' 0 > big.txt" }),
+    );
+    assert_eq!(
+        quota_fail.receipt.as_ref().unwrap().outcome,
+        ReceiptOutcome::Refused
+    );
+    assert_eq!(
+        quota_fail.receipt.as_ref().unwrap().reason_code.as_deref(),
+        Some("ERR_QUOTA_EXCEEDED")
+    );
+}
+
+#[test]
+fn mime_detection_across_read_binary_and_artifact_preview_info() {
+    let tmp = TempDir::new().unwrap();
+    let mut body = WorkspaceBody::default().with_workspace_root(tmp.path());
+    let sample_b64 = BASE64_STANDARD.encode(b"DATA");
+
+    let cases: &[(&str, &str, &str)] = &[
+        ("clip.mp4", "video/mp4", "video"),
+        ("clip.webm", "video/webm", "video"),
+        ("clip.mov", "video/quicktime", "video"),
+        ("clip.m4v", "video/x-m4v", "video"),
+        ("audio.mp3", "audio/mpeg", "audio"),
+        ("audio.wav", "audio/wav", "audio"),
+        ("audio.ogg", "audio/ogg", "audio"),
+        ("audio.m4a", "audio/mp4", "audio"),
+        ("audio.flac", "audio/flac", "audio"),
+        ("img.png", "image/png", "image"),
+        ("img.jpg", "image/jpeg", "image"),
+        ("img.jpeg", "image/jpeg", "image"),
+        ("img.gif", "image/gif", "image"),
+        ("img.webp", "image/webp", "image"),
+        ("img.avif", "image/avif", "image"),
+        ("img.svg", "image/svg+xml", "svg"),
+        ("doc.pdf", "application/pdf", "pdf"),
+        ("data.csv", "text/csv", "spreadsheet"),
+        ("data.tsv", "text/tab-separated-values", "spreadsheet"),
+        (
+            "sheet.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "spreadsheet",
+        ),
+        ("sheet.xls", "application/vnd.ms-excel", "spreadsheet"),
+        (
+            "sheet.ods",
+            "application/vnd.oasis.opendocument.spreadsheet",
+            "spreadsheet",
+        ),
+        (
+            "paper.docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "document",
+        ),
+        (
+            "slides.pptx",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "presentation",
+        ),
+        ("mesh.obj", "model/obj", "3d"),
+        ("mesh.stl", "model/stl", "3d"),
+        ("mesh.gltf", "model/gltf+json", "3d"),
+        ("mesh.glb", "model/gltf-binary", "3d"),
+        ("cfg.json", "application/json", "json"),
+        ("cfg.yaml", "application/yaml", "yaml"),
+        ("cfg.yml", "application/yaml", "yaml"),
+        ("notes.md", "text/markdown", "markdown"),
+        ("page.html", "text/html", "html"),
+        ("bundle.zip", "application/zip", "none"),
+    ];
+
+    for (idx, &(filename, expected_mime, expected_preview_kind)) in cases.iter().enumerate() {
+        let wb = exec_cap(
+            &mut body,
+            &format!("wb-{idx}"),
+            "workspace.write_binary",
+            "alice",
+            json!({ "path": format!("media/{filename}"), "content_base64": sample_b64 }),
+        );
+        assert_eq!(wb.receipt.as_ref().unwrap().outcome, ReceiptOutcome::Done);
+        assert_eq!(
+            parse_detail(&wb)["mime"],
+            expected_mime,
+            "write_binary {filename}"
+        );
+
+        let rb = exec_cap(
+            &mut body,
+            &format!("rb-{idx}"),
+            "workspace.read_binary",
+            "alice",
+            json!({ "path": format!("media/{filename}") }),
+        );
+        assert_eq!(rb.receipt.as_ref().unwrap().outcome, ReceiptOutcome::Done);
+        assert_eq!(
+            parse_detail(&rb)["mime"],
+            expected_mime,
+            "read_binary {filename}"
+        );
+
+        let art_id = format!("mime_art_{idx}");
+        let aw = exec_cap(
+            &mut body,
+            &format!("aw-{idx}"),
+            "artifact.write",
+            "alice",
+            json!({
+                "id": art_id,
+                "bundle_kind": "project",
+                "files": [{ "path": filename, "content": sample_b64, "encoding": "base64" }]
+            }),
+        );
+        assert_eq!(aw.receipt.as_ref().unwrap().outcome, ReceiptOutcome::Done);
+
+        let prev = exec_cap(
+            &mut body,
+            &format!("ap-{idx}"),
+            "artifact.preview_info",
+            "alice",
+            json!({ "id": art_id }),
+        );
+        assert_eq!(prev.receipt.as_ref().unwrap().outcome, ReceiptOutcome::Done);
+        let prev_json = parse_detail(&prev);
+        assert_eq!(
+            prev_json["entry_mime"], expected_mime,
+            "preview_info entry_mime for {filename}"
+        );
+        assert_eq!(
+            prev_json["preview_kind"], expected_preview_kind,
+            "preview_info preview_kind for {filename}"
+        );
+    }
 }

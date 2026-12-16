@@ -42,7 +42,10 @@ use regex::Regex;
 use serde_json::{Value, json};
 
 pub use artifacts::{Artifact, ArtifactBundleFile, ArtifactVersion};
-pub use config::{WorkspaceConfig, is_rbac_enabled_from_env, resolve_state_dir_from_env};
+pub use config::{
+    EnvironmentMode, WorkspaceConfig, is_blocked_passthrough_env, is_rbac_enabled_from_env,
+    resolve_state_dir_from_env,
+};
 pub use pdf_body::{PdfBlobResolver, PdfReaderBody};
 pub use pdf_config::PdfReaderConfig;
 use sandbox::{
@@ -66,6 +69,15 @@ const MAX_GREP_LINE_CHARS: usize = 400;
 const DEFAULT_GLOB_LIMIT: usize = 200;
 const MAX_GLOB_LIMIT: usize = 1000;
 const SAFE_PATH_ENV: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+const RUNTIME_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Runtime tool discovered on the effective `PATH` during plugin startup.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DetectedRuntime {
+    pub name: String,
+    pub path: String,
+    pub version: String,
+}
 
 /// Waist-2 capability body providing isolated per-actor workspaces.
 pub struct WorkspaceBody {
@@ -73,6 +85,8 @@ pub struct WorkspaceBody {
     place: PlaceId,
     config: WorkspaceConfig,
     workspace_root: PathBuf,
+    effective_path: String,
+    detected_runtimes: Vec<DetectedRuntime>,
     rbac_enabled: bool,
     held_actions: HashSet<ActionId>,
     clock_now_ms: u64,
@@ -87,16 +101,20 @@ impl Default for WorkspaceBody {
 
 impl WorkspaceBody {
     /// Creates a [`WorkspaceBody`] using `config`, resolving `workspace_root` and `rbac_enabled`
-    /// from configuration/environment.
+    /// from configuration/environment and probing runtimes on effective `PATH` once at startup.
     #[must_use]
     pub fn with_config(config: WorkspaceConfig) -> Self {
         let workspace_root = config.resolve_workspace_root();
+        let effective_path = build_effective_path(&config.extra_path);
+        let detected_runtimes = probe_runtimes(&effective_path);
         let rbac_enabled = is_rbac_enabled_from_env();
         Self {
             body_id: BodyId::new(DEFAULT_BODY_ID),
             place: PlaceId::new(DEFAULT_PLACE_ID),
             config,
             workspace_root,
+            effective_path,
+            detected_runtimes,
             rbac_enabled,
             held_actions: HashSet::new(),
             clock_now_ms: 0,
@@ -161,6 +179,18 @@ impl WorkspaceBody {
     #[must_use]
     pub fn workspace_root(&self) -> &Path {
         &self.workspace_root
+    }
+
+    /// Returns the effective `PATH` string used by `workspace.run` and runtime probing.
+    #[must_use]
+    pub fn effective_path(&self) -> &str {
+        &self.effective_path
+    }
+
+    /// Returns the runtimes probed on effective `PATH` at startup.
+    #[must_use]
+    pub fn detected_runtimes(&self) -> &[DetectedRuntime] {
+        &self.detected_runtimes
     }
 
     fn current_timestamp_ms(&self) -> u64 {
@@ -402,6 +432,7 @@ impl WorkspaceBody {
                     communicative: false,
                     identity_changing: false,
                     irreversible: false,
+                    pin_static_core: true,
                     ..CapabilityFlags::default()
                 },
                 5u64,
@@ -422,6 +453,7 @@ impl WorkspaceBody {
                     communicative: false,
                     identity_changing: false,
                     irreversible: false,
+                    pin_static_core: true,
                     ..CapabilityFlags::default()
                 },
                 10u64,
@@ -506,6 +538,7 @@ impl WorkspaceBody {
                     communicative: false,
                     identity_changing: false,
                     irreversible: false,
+                    pin_static_core: true,
                     ..CapabilityFlags::default()
                 },
                 10u64,
@@ -611,25 +644,21 @@ impl WorkspaceBody {
                 false,
             ),
             (
-                "workspace.run",
-                "Execute a bounded shell command inside the actor's sandbox workspace (e.g. python3 scripts to generate PDFs/files; pass returned paths to chat.send_media to send files). Payload JSON: {\"command\": string, \"timeout\"?: int, \"cwd\"?: string}",
+                "workspace.env_info",
+                "Inspect workspace environment_mode, OS/arch, execution limits, disk quota usage, proxy availability, and detected runtimes on effective PATH. Payload JSON: {}",
                 json!({
                     "type": "object",
-                    "properties": {
-                        "command": { "type": "string" },
-                        "timeout": { "type": "integer", "minimum": 1 },
-                        "cwd": { "type": "string" }
-                    },
-                    "required": ["command"]
+                    "properties": {}
                 }),
                 CapabilityFlags {
                     communicative: false,
                     identity_changing: false,
-                    irreversible: true,
+                    irreversible: false,
+                    pin_static_core: true,
                     ..CapabilityFlags::default()
                 },
-                1_000u64,
-                true,
+                5u64,
+                false,
             ),
         ];
 
@@ -656,6 +685,48 @@ impl WorkspaceBody {
                 },
             )
             .collect();
+
+        let default_timeout = self.config.timeout_secs.max(1);
+        let max_timeout = self.config.max_timeout_secs.max(default_timeout);
+        let run_description = format!(
+            "Execute a bounded shell command inside the actor's sandbox workspace (environment_mode: {}, timeout: {}s default / {}s max; available runtimes: {}). Payload JSON: {{\"command\": string, \"timeout\"?: int, \"cwd\"?: string}}",
+            self.config.environment_mode,
+            default_timeout,
+            max_timeout,
+            format_concise_runtime_summary(&self.detected_runtimes),
+        );
+        let run_input_schema = json!({
+            "type": "object",
+            "properties": {
+                "command": { "type": "string" },
+                "timeout": { "type": "integer", "minimum": 1 },
+                "cwd": { "type": "string" }
+            },
+            "required": ["command"]
+        });
+        let run_flags = CapabilityFlags {
+            communicative: false,
+            identity_changing: false,
+            irreversible: true,
+            pin_static_core: self.config.run_enabled,
+            ..CapabilityFlags::default()
+        };
+        let run_schema = json!({
+            "capability": "workspace.run",
+            "input": run_input_schema,
+            "place": self.place.as_str(),
+            "long_running": true,
+            "irreversible": run_flags.irreversible,
+        });
+        descriptors.push(CapabilityDescriptor {
+            id: CapabilityId::new("workspace.run"),
+            description: run_description,
+            places: vec![self.place.clone()],
+            flags: run_flags,
+            typical_latency_ms: 1_000u64,
+            capability_schema_hash: capability_schema_hash(&run_schema),
+            sensed_effect: None,
+        });
         sort_capabilities(&mut descriptors);
         descriptors
     }
@@ -721,6 +792,7 @@ impl WorkspaceBody {
             "workspace.edit" => self.cap_edit(&actor_root, payload, quota_bytes),
             "workspace.grep" => self.cap_grep(&actor_root, payload),
             "workspace.glob" => self.cap_glob(&actor_root, payload),
+            "workspace.env_info" => self.cap_env_info(&actor_root, quota_bytes),
             "workspace.run" => self.cap_run(&actor_root, payload, quota_bytes),
             _ => Err(OpError::failed(
                 "ERR_UNKNOWN_CAPABILITY",
@@ -1067,6 +1139,33 @@ impl WorkspaceBody {
         Ok(json!({ "matches": matches }))
     }
 
+    fn cap_env_info(&self, actor_root: &Path, quota_bytes: u64) -> Result<Value, OpError> {
+        let used_bytes = recursive_dir_bytes(actor_root)?;
+        let default_timeout = self.config.timeout_secs.max(1);
+        let max_timeout = self.config.max_timeout_secs.max(default_timeout);
+        let proxy_configured = self.config.passthrough_env.iter().any(|name| {
+            let trimmed = name.trim();
+            !is_blocked_passthrough_env(trimmed)
+                && matches!(
+                    trimmed.to_ascii_uppercase().as_str(),
+                    "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY"
+                )
+                && std::env::var_os(trimmed).is_some_and(|v| !v.is_empty())
+        });
+        Ok(json!({
+            "environment_mode": self.config.environment_mode.as_str(),
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "run_enabled": self.config.run_enabled,
+            "timeout_secs": default_timeout,
+            "max_timeout_secs": max_timeout,
+            "quota_bytes": quota_bytes,
+            "used_bytes": used_bytes,
+            "proxy_configured": proxy_configured,
+            "detected_runtimes": self.detected_runtimes,
+        }))
+    }
+
     fn cap_run(
         &self,
         actor_root: &Path,
@@ -1090,11 +1189,12 @@ impl WorkspaceBody {
         }
 
         let command = required_nonempty_str(payload, "command")?;
-        let max_secs = self.config.timeout_secs.max(1);
+        let default_secs = self.config.timeout_secs.max(1);
+        let max_secs = self.config.max_timeout_secs.max(default_secs);
         let timeout_secs = payload
             .get("timeout")
             .and_then(Value::as_u64)
-            .map_or(max_secs, |v| v.clamp(1, max_secs));
+            .map_or(default_secs, |v| v.clamp(1, max_secs));
 
         let run_cwd = match payload
             .get("cwd")
@@ -1122,19 +1222,42 @@ impl WorkspaceBody {
             None => actor_root.to_path_buf(),
         };
 
-        let mut child = Command::new("sh")
-            .arg("-c")
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
             .arg(command)
             .current_dir(&run_cwd)
             .env_clear()
-            .env("PATH", SAFE_PATH_ENV)
+            .env("PATH", &self.effective_path)
             .env("HOME", actor_root)
             .env("PWD", &run_cwd)
             .env("LANG", "C.UTF-8")
             .env("TERM", "dumb")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        for var_name in &self.config.passthrough_env {
+            let trimmed = var_name.trim();
+            if is_blocked_passthrough_env(trimmed)
+                || matches!(
+                    trimmed.to_ascii_uppercase().as_str(),
+                    "PATH" | "HOME" | "PWD" | "LANG" | "TERM"
+                )
+            {
+                continue;
+            }
+            if let Some(val) = std::env::var_os(trimmed) {
+                cmd.env(trimmed, val);
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+
+        let mut child = cmd
             .spawn()
             .map_err(|e| OpError::failed("ERR_RUN_SPAWN", format!("failed to spawn shell: {e}")))?;
 
@@ -1167,15 +1290,13 @@ impl WorkspaceBody {
                 Ok(None) => {
                     if Instant::now() >= deadline {
                         timed_out = true;
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        terminate_child_process_group(&mut child);
                         break;
                     }
                     thread::sleep(Duration::from_millis(10));
                 }
                 Err(err) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_child_process_group(&mut child);
                     return Err(OpError::failed(
                         "ERR_RUN_WAIT",
                         format!("failed while waiting on command: {err}"),
@@ -1197,6 +1318,15 @@ impl WorkspaceBody {
             if rem.is_zero() || done_rx.recv_timeout(rem).is_err() {
                 break;
             }
+        }
+
+        let post_used = recursive_dir_bytes(actor_root)?;
+        if (self.rbac_enabled && quota_bytes == 0) || post_used > quota_bytes {
+            return Err(SandboxError::QuotaExceeded {
+                used: post_used,
+                quota: quota_bytes,
+            }
+            .into());
         }
 
         let stdout_str = stdout_buf
@@ -1699,6 +1829,7 @@ impl BodyHandler for WorkspaceBody {
                 | "workspace.edit"
                 | "workspace.grep"
                 | "workspace.glob"
+                | "workspace.env_info"
                 | "workspace.run"
                 | "workspace.stage_blob"
                 | "workspace.list_dir"
@@ -2073,6 +2204,210 @@ fn collect_sandbox_files(canonical_root: &Path, start: &Path) -> Result<Vec<Path
 
     files.sort();
     Ok(files)
+}
+
+fn build_effective_path(extra_path: &[String]) -> String {
+    let mut dirs: Vec<String> = Vec::new();
+    for raw in SAFE_PATH_ENV
+        .split(':')
+        .chain(extra_path.iter().map(String::as_str))
+    {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !dirs.iter().any(|existing| existing == trimmed) {
+            dirs.push(trimmed.to_owned());
+        }
+    }
+    dirs.join(":")
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn find_on_path(bin_name: &str, effective_path: &str) -> Option<PathBuf> {
+    for dir in effective_path.split(':').filter(|s| !s.is_empty()) {
+        let candidate = Path::new(dir).join(bin_name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn probe_runtime_version(bin_path: &Path, args: &[&str], effective_path: &str) -> Option<String> {
+    let mut child = Command::new(bin_path)
+        .args(args)
+        .env_clear()
+        .env("PATH", effective_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+
+    let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    if let Some(stdout) = child.stdout.take() {
+        spawn_capped_reader(stdout, Arc::clone(&stdout_buf), 4096, done_tx.clone());
+    } else {
+        let _ = done_tx.send(());
+    }
+    if let Some(stderr) = child.stderr.take() {
+        spawn_capped_reader(stderr, Arc::clone(&stderr_buf), 4096, done_tx);
+    } else {
+        let _ = done_tx.send(());
+    }
+
+    let deadline = Instant::now() + RUNTIME_PROBE_TIMEOUT;
+    let success = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    terminate_child_process_group(&mut child);
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => {
+                terminate_child_process_group(&mut child);
+                return None;
+            }
+        }
+    };
+
+    let drain_deadline = Instant::now() + Duration::from_millis(100);
+    for _ in 0..2 {
+        let rem = drain_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() || done_rx.recv_timeout(rem).is_err() {
+            break;
+        }
+    }
+
+    if !success {
+        return None;
+    }
+
+    let stdout_str = stdout_buf
+        .lock()
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    let stderr_str = stderr_buf
+        .lock()
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    let first_line = stdout_str
+        .lines()
+        .chain(stderr_str.lines())
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("installed");
+
+    let cleaned = first_line
+        .split(" Copyright")
+        .next()
+        .unwrap_or(first_line)
+        .trim();
+    let capped: String = cleaned.chars().take(96).collect();
+    Some(capped)
+}
+
+fn probe_runtimes(effective_path: &str) -> Vec<DetectedRuntime> {
+    const SPECS: &[(&[&str], &[&str])] = &[
+        (&["node"], &["--version"]),
+        (&["npm"], &["--version"]),
+        (&["python3"], &["--version"]),
+        (&["ffmpeg"], &["-version"]),
+        (&["chromium", "google-chrome"], &["--version"]),
+        (&["pandoc"], &["--version"]),
+        (&["git"], &["--version"]),
+        (&["cargo"], &["--version"]),
+        (&["go"], &["version"]),
+    ];
+
+    let mut runtimes = Vec::new();
+    for (candidates, args) in SPECS {
+        for &bin_name in *candidates {
+            if let Some(bin_path) = find_on_path(bin_name, effective_path)
+                && let Some(version) = probe_runtime_version(&bin_path, args, effective_path)
+            {
+                runtimes.push(DetectedRuntime {
+                    name: bin_name.to_owned(),
+                    path: bin_path.display().to_string(),
+                    version,
+                });
+                break;
+            }
+        }
+    }
+    runtimes
+}
+
+fn concise_version(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("Python ")
+        .or_else(|| trimmed.strip_prefix("git version "))
+        .or_else(|| trimmed.strip_prefix("ffmpeg version "))
+        .or_else(|| trimmed.strip_prefix("go version "))
+        .or_else(|| trimmed.strip_prefix("pandoc "))
+        .unwrap_or(trimmed);
+    let first_token = stripped.split_whitespace().next().unwrap_or(stripped);
+    first_token.chars().take(32).collect()
+}
+
+fn format_concise_runtime_summary(runtimes: &[DetectedRuntime]) -> String {
+    if runtimes.is_empty() {
+        return "none detected on PATH".to_owned();
+    }
+    runtimes
+        .iter()
+        .map(|rt| format!("{} ({})", rt.name, concise_version(&rt.version)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn terminate_child_process_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id().to_string();
+        let _ = Command::new("sh")
+            .args(["-c", "kill -TERM -\"$1\" 2>/dev/null || true", "_", &pid])
+            .env_clear()
+            .env("PATH", SAFE_PATH_ENV)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        thread::sleep(Duration::from_millis(25));
+        if matches!(child.try_wait(), Ok(None)) {
+            let _ = Command::new("sh")
+                .args(["-c", "kill -KILL -\"$1\" 2>/dev/null || true", "_", &pid])
+                .env_clear()
+                .env("PATH", SAFE_PATH_ENV)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn spawn_capped_reader<R: Read + Send + 'static>(

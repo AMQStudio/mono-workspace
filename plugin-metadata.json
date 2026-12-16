@@ -52,6 +52,65 @@
       "secret": false
     },
     {
+      "key": "max_timeout_secs",
+      "type": "number",
+      "label": {
+        "en": "Max Per-Call Timeout (Seconds)",
+        "id": "Batas Waktu Maksimum Per Panggilan (Detik)"
+      },
+      "description": {
+        "en": "Hard upper bound in seconds for per-call workspace.run timeout overrides.",
+        "id": "Batas atas keras dalam detik untuk penimpaan timeout per panggilan workspace.run."
+      },
+      "default": 300,
+      "required": false,
+      "secret": false
+    },
+    {
+      "key": "environment_mode",
+      "type": "select",
+      "label": {
+        "en": "Environment Mode",
+        "id": "Mode Lingkungan"
+      },
+      "description": {
+        "en": "Workspace execution mode reported to the agent (local host or isolated sandbox).",
+        "id": "Mode eksekusi workspace yang dilaporkan ke agen (host lokal atau sandbox terisolasi)."
+      },
+      "default": "local",
+      "options": ["local", "sandbox"],
+      "required": false,
+      "secret": false
+    },
+    {
+      "key": "extra_path",
+      "type": "string_list",
+      "label": {
+        "en": "Extra PATH Directories",
+        "id": "Direktori PATH Tambahan"
+      },
+      "description": {
+        "en": "Additional directories appended to PATH inside workspace.run.",
+        "id": "Direktori tambahan yang ditambahkan ke PATH di dalam workspace.run."
+      },
+      "required": false,
+      "secret": false
+    },
+    {
+      "key": "passthrough_env",
+      "type": "string_list",
+      "label": {
+        "en": "Allowed Passthrough Env Vars",
+        "id": "Variabel Env yang Diteruskan"
+      },
+      "description": {
+        "en": "Explicit allowlist of non-secret environment variable names forwarded to workspace.run.",
+        "id": "Daftar izin eksplisit nama variabel lingkungan non-rahasia yang diteruskan ke workspace.run."
+      },
+      "required": false,
+      "secret": false
+    },
+    {
       "key": "max_output_bytes",
       "type": "number",
       "label": {
@@ -216,6 +275,7 @@
         "workspace.glob": "Find Files",
         "workspace.grep": "Search File Contents",
         "workspace.run": "Run Commands",
+        "workspace.env_info": "Inspect Environment",
         "workspace.list_dir": "List Directory",
         "workspace.mkdir": "Create Directory",
         "workspace.rename": "Rename or Move Files",
@@ -251,6 +311,7 @@
         "workspace.glob": "Cari Berkas",
         "workspace.grep": "Telusuri Isi Berkas",
         "workspace.run": "Jalankan Perintah",
+        "workspace.env_info": "Info Lingkungan",
         "workspace.list_dir": "Daftar Direktori",
         "workspace.mkdir": "Buat Direktori",
         "workspace.rename": "Ubah Nama atau Pindah Berkas",
@@ -278,6 +339,6 @@
     "binary": "plugin-workspace",
     "waist2": "monoharness.body.v1",
     "protocol_version": "1.0",
-    "capabilities": ["workspace.read", "workspace.write", "workspace.edit", "workspace.grep", "workspace.glob", "workspace.run", "workspace.list_dir", "workspace.mkdir", "workspace.rename", "workspace.delete", "workspace.read_binary", "workspace.write_binary", "workspace.stage_blob", "pdf.index", "pdf.search", "pdf.read_page", "pdf.list", "pdf.delete", "artifact.list", "artifact.get", "artifact.write", "artifact.version", "artifact.rename", "artifact.pin", "artifact.delete", "artifact.preview_info"]
+    "capabilities": ["workspace.read", "workspace.write", "workspace.edit", "workspace.grep", "workspace.glob", "workspace.run", "workspace.env_info", "workspace.list_dir", "workspace.mkdir", "workspace.rename", "workspace.delete", "workspace.read_binary", "workspace.write_binary", "workspace.stage_blob", "pdf.index", "pdf.search", "pdf.read_page", "pdf.list", "pdf.delete", "artifact.list", "artifact.get", "artifact.write", "artifact.version", "artifact.rename", "artifact.pin", "artifact.delete", "artifact.preview_info"]
   }
 }
