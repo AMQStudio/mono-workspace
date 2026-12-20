@@ -33,6 +33,7 @@ struct BgJobLifecycle {
 
 struct BgJobEntry {
     job_id: String,
+    origin_action_id: String,
     actor_key: String,
     command: String,
     cwd: String,
@@ -79,6 +80,7 @@ pub(crate) struct BgJobManager {
 
 /// Parameters required to launch a background command inside the actor sandbox.
 pub(crate) struct BgSpawnSpec<'a> {
+    pub(crate) origin_action_id: String,
     pub(crate) actor_key: &'a str,
     pub(crate) command: &'a str,
     pub(crate) rel_cwd: &'a str,
@@ -106,19 +108,6 @@ impl BgJobManager {
 
     fn completion_hook(&self) -> Option<CompletionHook> {
         self.completion_hook.lock().ok().and_then(|g| g.clone())
-    }
-
-    /// Arms/disarms the completion percept for a still-running job (used when a sync
-    /// run is promoted to background after the auto-bg window elapses).
-    pub(crate) fn set_notify_on_finish(&self, job_id: &str, notify: bool) {
-        let reg = match self.registry.lock() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
-        if let Some(job) = reg.jobs.get(job_id) {
-            job.notify_on_finish
-                .store(notify, std::sync::atomic::Ordering::SeqCst);
-        }
     }
 
     /// Waits up to `wait` for `job_id` to leave the `running` state, then returns its
@@ -159,11 +148,12 @@ impl BgJobManager {
                 thread::sleep(Duration::from_millis(20));
             }
         }
-        Ok(snapshot_job(&job))
+        Ok(snapshot_with_promotion(&job, true))
     }
 
     pub(crate) fn spawn(&self, spec: BgSpawnSpec<'_>) -> Result<Value, OpError> {
         let BgSpawnSpec {
+            origin_action_id,
             actor_key,
             command,
             rel_cwd,
@@ -266,6 +256,7 @@ impl BgJobManager {
 
         let entry = Arc::new(BgJobEntry {
             job_id: job_id.clone(),
+            origin_action_id: origin_action_id.clone(),
             actor_key: actor_key.to_owned(),
             command: command.to_owned(),
             cwd: rel_cwd.to_owned(),
@@ -374,6 +365,7 @@ impl BgJobManager {
                     "kind": "bg_job_completed",
                     "status": "bg_job_completed",
                     "job_id": entry.job_id,
+                    "origin_action_id": entry.origin_action_id,
                     "command": entry.command,
                     "cwd": entry.cwd,
                     "place": entry.place,
@@ -394,6 +386,7 @@ impl BgJobManager {
         Ok(json!({
             "bg": true,
             "job_id": job_id,
+            "origin_action_id": origin_action_id,
             "pid": pid,
             "status": "running",
             "running": true,
@@ -563,10 +556,22 @@ fn tail_text(buf: &Mutex<Vec<u8>>) -> String {
 }
 
 fn snapshot_job(job: &BgJobEntry) -> Value {
+    snapshot_with_promotion(job, false)
+}
+
+fn snapshot_with_promotion(job: &BgJobEntry, promote: bool) -> Value {
     let st = job
         .lifecycle
         .lock()
-        .map(|g| g.clone())
+        .map(|g| {
+            // Arm under the same mutex used to commit terminal state. A command
+            // finishing at the deadline must either return its result synchronously
+            // or notify the caller once, even if it exits before we copy stdout.
+            if promote && g.status == "running" {
+                job.notify_on_finish.store(true, Ordering::SeqCst);
+            }
+            g.clone()
+        })
         .unwrap_or(BgJobLifecycle {
             status: "unknown",
             exit_code: None,
@@ -585,6 +590,7 @@ fn snapshot_job(job: &BgJobEntry) -> Value {
         .unwrap_or_default();
     json!({
         "job_id": job.job_id,
+        "origin_action_id": job.origin_action_id,
         "pid": job.pid,
         "command": job.command,
         "cwd": job.cwd,

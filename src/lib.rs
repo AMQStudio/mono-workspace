@@ -1588,6 +1588,11 @@ impl WorkspaceBody {
             .collect();
         let rel_cwd = run_cwd.display().to_string();
         let spawned = self.bg_jobs.spawn(bg::BgSpawnSpec {
+            origin_action_id: payload
+                .get("_origin_action_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
             actor_key,
             command: &command,
             rel_cwd: &rel_cwd,
@@ -1622,12 +1627,13 @@ impl WorkspaceBody {
             .and_then(Value::as_bool)
             .unwrap_or(false)
         {
-            self.bg_jobs.set_notify_on_finish(&job_id, true);
             let stdout_s = snapshot.get("stdout").and_then(Value::as_str).unwrap_or("");
             let stderr_s = snapshot.get("stderr").and_then(Value::as_str).unwrap_or("");
             return Ok(json!({
                 "status": "running_in_background",
                 "promoted_to_bg": true,
+                "origin_action_id": spawned["origin_action_id"],
+                "running": true,
                 "bg": true,
                 "job_id": job_id,
                 "command": command,
@@ -1638,7 +1644,7 @@ impl WorkspaceBody {
                 "place": self.place.as_str(),
                 "soul_id": soul_id,
                 "session_place": session_place,
-                "hint": "Command is still running in the background. Briefly tell the user it continues in the background, then keep working or end the turn cleanly. You will be notified automatically when it finishes (bg_job_completed) — do not poll.",
+                "hint": "Command is still running in the background. Keep the task open. Continue independent work or wait for bg_job_completed without polling. Verify the result before delivery.",
             }));
         }
 
@@ -2481,28 +2487,39 @@ impl BodyHandler for WorkspaceBody {
             });
         }
 
-        let payload_val: Value = match serde_json::from_slice::<Value>(params.payload.as_bytes()) {
-            Ok(Value::Object(map)) => Value::Object(map),
-            _ => {
-                let receipt = make_terminal_receipt(
-                    params.action_id,
-                    params.capability_id,
-                    ReceiptOutcome::Failed,
-                    Some("ERR_INVALID_PAYLOAD".to_owned()),
-                    Some("payload must be a JSON object".to_owned()),
-                    Some(TerminationReason::Normal),
-                    Some(0.0),
-                    Some(0),
-                    params.h_act,
-                    Time::from_millis(self.clock_now_ms),
-                );
-                return Ok(ActionExecuteResult {
-                    accepted: true,
-                    receipt: Some(receipt),
-                });
+        let payload_bytes = params.payload.as_bytes();
+        let payload_empty = payload_bytes.iter().all(u8::is_ascii_whitespace);
+        let mut payload_val: Value = if payload_empty {
+            // Tolerate an empty payload for capabilities whose arguments are optional.
+            Value::Object(serde_json::Map::new())
+        } else {
+            match serde_json::from_slice::<Value>(payload_bytes) {
+                Ok(Value::Object(map)) => Value::Object(map),
+                _ => {
+                    let receipt = make_terminal_receipt(
+                        params.action_id,
+                        params.capability_id,
+                        ReceiptOutcome::Failed,
+                        Some("ERR_INVALID_PAYLOAD".to_owned()),
+                        Some("payload must be a JSON object".to_owned()),
+                        Some(TerminationReason::Normal),
+                        Some(0.0),
+                        Some(0),
+                        params.h_act,
+                        Time::from_millis(self.clock_now_ms),
+                    );
+                    return Ok(ActionExecuteResult {
+                        accepted: true,
+                        receipt: Some(receipt),
+                    });
+                }
             }
         };
 
+        if cap_str == "workspace.run" {
+            // Correlation comes from the dispatch envelope, never model arguments.
+            payload_val["_origin_action_id"] = json!(params.action_id.as_str());
+        }
         let receipt = match self.execute_capability(cap_str, &payload_val, &params.audience) {
             Ok(result_json) => make_terminal_receipt(
                 params.action_id,
@@ -3380,13 +3397,23 @@ mod wave3_tests {
             ..Default::default()
         };
         let body = WorkspaceBody::with_config(cfg);
+        let (tx, rx) = std::sync::mpsc::channel();
+        body.set_bg_completion_hook(Arc::new(move |payload| {
+            let _ = tx.send(payload);
+        }));
         let actor_root = dir.path().join("per_owner");
         fs::create_dir_all(&actor_root).unwrap();
         let res = body
             .cap_run(
                 "per_owner",
                 &actor_root,
-                &json!({ "command": "sleep 3; echo done", "auto_bg_secs": 1, "timeout": 30 }),
+                &json!({
+                    "command": "sleep 2; echo done",
+                    "_origin_action_id": "act-promotion",
+                    "auto_bg_secs": 1,
+                    "timeout": 30,
+                    "session_place": "web:soul:test"
+                }),
                 1_000_000,
                 &Audience::empty(),
             )
@@ -3396,8 +3423,20 @@ mod wave3_tests {
             "expected promotion payload: {res}"
         );
         assert_eq!(res["status"], "running_in_background");
-        assert!(res["job_id"].as_str().is_some_and(|s| s.starts_with("bg-")));
+        assert_eq!(res["origin_action_id"], "act-promotion");
+        assert_eq!(res["running"], true);
+        let job_id = res["job_id"].as_str().expect("job_id string");
+        assert!(job_id.starts_with("bg-"));
         assert!(res["elapsed_ms"].as_u64().is_some());
+        let completed = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("bg_job_completed hook must fire when promoted command finishes");
+        assert_eq!(completed["kind"], "bg_job_completed");
+        assert_eq!(completed["job_id"], job_id);
+        assert_eq!(completed["origin_action_id"], res["origin_action_id"]);
+        assert_eq!(completed["exit_code"], 0);
+        assert_eq!(completed["session_place"], "web:soul:test");
+        assert!(rx.try_recv().is_err());
         body.shutdown_bg_jobs();
     }
 

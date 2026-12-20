@@ -34,6 +34,13 @@ tags: ["video", "audio", "ffmpeg", "mp4", "mp3", "media"]
   add captions/subtitles (`.srt` sidecar or burned-in only when asked) —
   never ship a render whose timing/duration you didn't verify.
 - Keep intermediates in `/tmp`; copy only the final master to `deliverables/`.
+- **Remotion**: `/tmp` is disk-backed scratch inside your workspace quota
+  (cleared on runtime restart); deps (~260 MB) plus Remotion's webpack cache
+  (~200 MB) would exhaust it. Always render with `--bundle-cache=false
+  --concurrency=1`, write the output to `/tmp` first, then copy the final mp4
+  to `deliverables/`. The browser comes from `REMOTION_CHROME_EXECUTABLE`
+  (already set); do not add Chromium flags. `workspace.run` workdir must be
+  relative to the workspace root; absolute paths are rejected.
 
 ## Verify before sending (always)
 
