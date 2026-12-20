@@ -50,9 +50,10 @@ pub use config::{
 pub use pdf_body::{PdfBlobResolver, PdfReaderBody};
 pub use pdf_config::PdfReaderConfig;
 use sandbox::{
-    SandboxError, TRANSIENT_CACHE_DIRS, check_write_limits, display_relative, effective_quota_bytes,
-    ensure_actor_root, infer_mime_type, metadata_modified_ms, recursive_dir_bytes_excluding,
-    resolve_actor_key, resolve_in_sandbox, validate_utf8_text, write_atomic,
+    SandboxError, TRANSIENT_CACHE_DIRS, check_write_limits, display_relative,
+    effective_quota_bytes, ensure_actor_root, infer_mime_type, metadata_modified_ms,
+    recursive_dir_bytes_excluding, resolve_actor_key, resolve_in_sandbox, validate_utf8_text,
+    write_atomic,
 };
 
 /// Default Waist-2 body identifier for `plugin-workspace`.
@@ -128,6 +129,217 @@ impl WorkspaceBody {
     /// Terminates any running background commands owned by this workspace body.
     pub fn shutdown_bg_jobs(&self) {
         self.bg_jobs.shutdown_all();
+    }
+
+    /// Returns the static capability IDs exposed by `WorkspaceBody`.
+    #[must_use]
+    pub fn capability_ids(&self) -> Vec<&'static str> {
+        vec![
+            "artifact.list",
+            "artifact.get",
+            "artifact.write",
+            "artifact.version",
+            "artifact.rename",
+            "artifact.pin",
+            "artifact.delete",
+            "artifact.preview_info",
+            "workspace.stage_blob",
+            "workspace.export_blob",
+            "workspace.read",
+            "workspace.write",
+            "workspace.edit",
+            "workspace.grep",
+            "workspace.glob",
+            "workspace.list_dir",
+            "workspace.mkdir",
+            "workspace.rename",
+            "workspace.delete",
+            "workspace.read_binary",
+            "workspace.write_binary",
+            "workspace.env_info",
+            "workspace.bg_status",
+            "workspace.bg_kill",
+            "workspace.run",
+        ]
+    }
+
+    /// Serves a Waist-2 `blob/get` request for a workspace file or artifact handle.
+    ///
+    /// Supported handle formats:
+    /// - `ws/<actor_key>/<relative_path>`: reads a regular file inside the actor's sandbox.
+    /// - `artifact/<actor_key>/<artifact_id>`: reads the artifact's UTF-8 content bytes.
+    pub fn handle_blob_get(
+        &self,
+        params: &monoharness_body_sdk::BlobGetParams,
+    ) -> Result<monoharness_body_sdk::BlobGetResult, Waist2Error> {
+        self.handle_blob_get_with_mime(params).map(|(res, _)| res)
+    }
+
+    /// Serves a Waist-2 `blob/get` request and also returns the inferred MIME type.
+    pub fn handle_blob_get_with_mime(
+        &self,
+        params: &monoharness_body_sdk::BlobGetParams,
+    ) -> Result<(monoharness_body_sdk::BlobGetResult, String), Waist2Error> {
+        use monoharness_body_sdk::{BlobGetResult, OpaquePayload, sha256_hex};
+
+        let handle = params.blob_ref.trim();
+        let (bytes, mime) = if let Some(rest) = handle.strip_prefix("ws/") {
+            let (raw_actor, rel_path) = rest.split_once('/').ok_or_else(|| {
+                Waist2Error::invalid_receipt_transition(format!(
+                    "invalid workspace blob handle '{handle}'"
+                ))
+            })?;
+            let actor_key = sandbox::sanitize_actor_key(raw_actor);
+            let actor_root = self.workspace_root.join(&actor_key);
+            if !actor_root.is_dir() {
+                return Err(Waist2Error::invalid_receipt_transition(format!(
+                    "blob '{handle}' not found"
+                )));
+            }
+            let target = resolve_in_sandbox(&actor_root, rel_path).map_err(|e| {
+                Waist2Error::invalid_receipt_transition(format!(
+                    "invalid blob path '{handle}': {e}"
+                ))
+            })?;
+            let meta = fs::symlink_metadata(&target).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    Waist2Error::invalid_receipt_transition(format!("blob '{handle}' not found"))
+                } else {
+                    Waist2Error::invalid_receipt_transition(format!(
+                        "failed to stat blob '{handle}': {e}"
+                    ))
+                }
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(Waist2Error::invalid_receipt_transition(format!(
+                    "blob '{handle}' is not a regular file"
+                )));
+            }
+            if meta.len() > self.config.max_file_bytes {
+                return Err(Waist2Error::invalid_receipt_transition(format!(
+                    "blob '{handle}' exceeds max_file_bytes ({} > {})",
+                    meta.len(),
+                    self.config.max_file_bytes
+                )));
+            }
+            let bytes = fs::read(&target).map_err(|e| {
+                Waist2Error::invalid_receipt_transition(format!(
+                    "failed to read blob '{handle}': {e}"
+                ))
+            })?;
+            let mime = sandbox::infer_mime_type(rel_path).to_owned();
+            (bytes, mime)
+        } else if let Some(rest) = handle.strip_prefix("artifact/") {
+            let (raw_actor, raw_id) = rest.split_once('/').ok_or_else(|| {
+                Waist2Error::invalid_receipt_transition(format!(
+                    "invalid artifact blob handle '{handle}'"
+                ))
+            })?;
+            let actor_key = sandbox::sanitize_actor_key(raw_actor);
+            let actor_root = self.workspace_root.join(&actor_key);
+            if !actor_root.is_dir() {
+                return Err(Waist2Error::invalid_receipt_transition(format!(
+                    "blob '{handle}' not found"
+                )));
+            }
+            let art_json = artifacts::get_artifact(
+                &actor_root,
+                &json!({ "id": raw_id }),
+                self.config.max_file_bytes,
+            )
+            .map_err(|e| Waist2Error::invalid_receipt_transition(e.detail))?;
+            let content = art_json
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let mime = art_json
+                .get("mime_type")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("text/plain")
+                .to_owned();
+            (content.as_bytes().to_vec(), mime)
+        } else {
+            return Err(Waist2Error::invalid_receipt_transition(format!(
+                "unsupported blob handle '{handle}'"
+            )));
+        };
+
+        let actual_sha = sha256_hex(&bytes);
+        if let Some(expected) = params.expected_sha256.as_deref()
+            && !actual_sha.eq_ignore_ascii_case(expected)
+        {
+            return Err(Waist2Error::hash_mismatch(expected, &actual_sha));
+        }
+
+        Ok((
+            BlobGetResult {
+                blob_ref: handle.to_owned(),
+                sha256: actual_sha,
+                byte_len: bytes.len() as u64,
+                bytes: Some(OpaquePayload::from_bytes(bytes)),
+            },
+            mime,
+        ))
+    }
+
+    /// Handles a subscribed host lifecycle event (e.g. `session.deleted`).
+    pub fn handle_event(&self, event: &str, payload: &Value) -> Result<Value, String> {
+        if event != "session.deleted" {
+            return Ok(json!({ "ok": true, "ignored": true, "event": event }));
+        }
+        let place = payload
+            .get("place")
+            .or_else(|| payload.get("session_place"))
+            .or_else(|| payload.get("session_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "session.deleted requires non-empty 'place' or 'session_place'".to_owned()
+            })?;
+
+        let soul_id_filter = payload
+            .get("soul_id")
+            .or_else(|| payload.get("actor_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        // Scan all actor directories under workspace_root because artifact.write keys
+        // directories by resolved actor/audience, which may differ from `soul_id`.
+        let actor_roots: Vec<PathBuf> = if self.workspace_root.is_dir() {
+            fs::read_dir(&self.workspace_root)
+                .map_err(|e| format!("failed to scan workspace root: {e}"))?
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|p| p.is_dir())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut deleted_ids = Vec::new();
+        for actor_root in actor_roots {
+            let ids = artifacts::delete_session_artifacts(
+                &actor_root,
+                place,
+                soul_id_filter,
+                self.config.max_file_bytes,
+            )
+            .map_err(|e| e.detail)?;
+            deleted_ids.extend(ids);
+        }
+
+        let deleted = deleted_ids.len();
+        Ok(json!({
+            "ok": true,
+            "event": event,
+            "place": place,
+            "deleted": deleted,
+            "deleted_ids": deleted_ids,
+        }))
     }
 
     /// Registers the callback invoked when a background job (`bg: true` or promoted
@@ -820,9 +1032,11 @@ impl WorkspaceBody {
         match cap {
             "artifact.list" => {
                 artifacts::list_artifacts(&actor_root, payload, self.config.max_file_bytes)
+                    .map(|val| attach_artifact_list_blob_handles(val, &actor_key))
             }
             "artifact.get" => {
                 artifacts::get_artifact(&actor_root, payload, self.config.max_file_bytes)
+                    .map(|val| attach_artifact_blob_handle(val, &actor_key))
             }
             "artifact.write" => artifacts::write_artifact(
                 &actor_root,
@@ -830,35 +1044,39 @@ impl WorkspaceBody {
                 self.config.max_file_bytes,
                 quota_bytes,
                 self.current_timestamp_ms(),
-            ),
+            )
+            .map(|val| attach_artifact_ui_parts(val, &actor_key)),
             "artifact.version" => artifacts::version_artifact(
                 &actor_root,
                 payload,
                 self.config.max_file_bytes,
                 quota_bytes,
                 self.current_timestamp_ms(),
-            ),
+            )
+            .map(|val| attach_artifact_ui_parts(val, &actor_key)),
             "artifact.rename" => artifacts::rename_artifact(
                 &actor_root,
                 payload,
                 self.config.max_file_bytes,
                 quota_bytes,
                 self.current_timestamp_ms(),
-            ),
+            )
+            .map(|val| attach_artifact_ui_parts(val, &actor_key)),
             "artifact.pin" => artifacts::pin_artifact(
                 &actor_root,
                 payload,
                 self.config.max_file_bytes,
                 quota_bytes,
                 self.current_timestamp_ms(),
-            ),
+            )
+            .map(|val| attach_artifact_ui_parts(val, &actor_key)),
             "artifact.delete" => artifacts::delete_artifact(&actor_root, payload),
             "artifact.preview_info" => {
                 artifacts::preview_artifact(&actor_root, payload, self.config.max_file_bytes)
             }
             "workspace.stage_blob" => self.cap_stage_blob(&actor_root, payload, quota_bytes),
             "workspace.export_blob" => self.cap_export_blob(&actor_root, payload),
-            "workspace.list_dir" => self.cap_list_dir(&actor_root, payload),
+            "workspace.list_dir" => self.cap_list_dir(&actor_key, &actor_root, payload),
             "workspace.mkdir" => self.cap_mkdir(&actor_root, payload),
             "workspace.rename" => self.cap_rename(&actor_root, payload),
             "workspace.delete" => self.cap_delete(&actor_root, payload),
@@ -1269,9 +1487,8 @@ impl WorkspaceBody {
                 if raw_cwd.split('/').any(|seg| seg == "..") {
                     return Err(SandboxError::PathOutsideSandbox(raw_cwd.to_owned()).into());
                 }
-                let tmp_canon = fs::canonicalize("/tmp").map_err(|e| {
-                    SandboxError::Io(format!("failed to resolve /tmp: {e}"))
-                })?;
+                let tmp_canon = fs::canonicalize("/tmp")
+                    .map_err(|e| SandboxError::Io(format!("failed to resolve /tmp: {e}")))?;
                 let resolved = fs::canonicalize(raw_cwd).map_err(|e| {
                     if e.kind() == std::io::ErrorKind::NotFound {
                         SandboxError::NotFound(format!("no such directory: {raw_cwd}"))
@@ -1358,10 +1575,7 @@ impl WorkspaceBody {
                 continue;
             }
             if let Some(val) = std::env::var_os(trimmed) {
-                env_passthrough.push((
-                    trimmed.to_owned(),
-                    val.to_string_lossy().into_owned(),
-                ));
+                env_passthrough.push((trimmed.to_owned(), val.to_string_lossy().into_owned()));
             }
         }
 
@@ -1403,7 +1617,11 @@ impl WorkspaceBody {
             &job_id,
             Duration::from_secs(auto_bg_secs),
         )?;
-        if snapshot.get("running").and_then(Value::as_bool).unwrap_or(false) {
+        if snapshot
+            .get("running")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
             self.bg_jobs.set_notify_on_finish(&job_id, true);
             let stdout_s = snapshot.get("stdout").and_then(Value::as_str).unwrap_or("");
             let stderr_s = snapshot.get("stderr").and_then(Value::as_str).unwrap_or("");
@@ -1557,7 +1775,12 @@ impl WorkspaceBody {
         }))
     }
 
-    fn cap_list_dir(&self, actor_root: &Path, payload: &Value) -> Result<Value, OpError> {
+    fn cap_list_dir(
+        &self,
+        actor_key: &str,
+        actor_root: &Path,
+        payload: &Value,
+    ) -> Result<Value, OpError> {
         let raw_path = payload
             .get("path")
             .and_then(Value::as_str)
@@ -1630,14 +1853,23 @@ impl WorkspaceBody {
             } else {
                 continue;
             };
-            let row = json!({
+            let rel_path = display_relative(actor_root, &entry_path);
+            let mut row = json!({
                 "name": name,
-                "path": display_relative(actor_root, &entry_path),
+                "path": rel_path,
                 "kind": kind,
                 "size_bytes": size_bytes,
                 "modified_ms": metadata_modified_ms(&entry_meta),
                 "mime": mime,
             });
+            if !is_dir
+                && let Some(obj) = row.as_object_mut()
+            {
+                obj.insert(
+                    "blob_handle".to_owned(),
+                    Value::String(format!("ws/{actor_key}/{rel_path}")),
+                );
+            }
             rows.push((!is_dir, name, row));
         }
 
@@ -2093,10 +2325,7 @@ fn apply_smart_edit(
 
 fn build_edit_miss_hint(text: &str, old: &str, new: &str) -> String {
     let trimmed_new = new.trim();
-    if !trimmed_new.is_empty()
-        && text.contains(trimmed_new)
-        && trimmed_new != old.trim()
-    {
+    if !trimmed_new.is_empty() && text.contains(trimmed_new) && trimmed_new != old.trim() {
         return "old text not found in file; hint: replacement 'new' text already exists in the file (edit may already be applied)".to_owned();
     }
 
@@ -2442,6 +2671,95 @@ fn tail_str(text: &str) -> String {
     text.chars()
         .skip(text.chars().count() - TAIL_CHARS)
         .collect()
+}
+
+fn artifact_blob_handle(obj: &serde_json::Map<String, Value>, actor_key: &str) -> String {
+    let artifact_id = obj.get("id").and_then(Value::as_str).unwrap_or("");
+    let source_path = obj
+        .get("source_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let rel_path = source_path
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!(".artifacts/{artifact_id}.json"));
+    format!("ws/{actor_key}/{rel_path}")
+}
+
+fn attach_artifact_blob_handle(mut val: Value, actor_key: &str) -> Value {
+    if let Some(obj) = val.as_object_mut() {
+        let blob_handle = artifact_blob_handle(obj, actor_key);
+        obj.insert("blob_handle".to_owned(), Value::String(blob_handle));
+    }
+    val
+}
+
+fn attach_artifact_list_blob_handles(mut val: Value, actor_key: &str) -> Value {
+    if let Some(list) = val.get_mut("artifacts").and_then(Value::as_array_mut) {
+        for item in list {
+            if let Some(obj) = item.as_object_mut() {
+                let blob_handle = artifact_blob_handle(obj, actor_key);
+                obj.insert("blob_handle".to_owned(), Value::String(blob_handle));
+            }
+        }
+    }
+    val
+}
+
+fn attach_artifact_ui_parts(mut val: Value, actor_key: &str) -> Value {
+    let Some(obj) = val.as_object_mut() else {
+        return val;
+    };
+    let artifact_id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let title = obj
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or(&artifact_id)
+        .to_owned();
+    let source_path = obj
+        .get("source_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let name = source_path
+        .as_deref()
+        .and_then(|p| Path::new(p).file_name().and_then(|n| n.to_str()))
+        .unwrap_or(&title)
+        .to_owned();
+    let mime = obj
+        .get("mime_type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("application/octet-stream")
+        .to_owned();
+    let version = obj
+        .get("current_version")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
+    let blob_handle = artifact_blob_handle(obj, actor_key);
+
+    obj.insert("blob_handle".to_owned(), Value::String(blob_handle.clone()));
+    obj.insert(
+        "ui_parts".to_owned(),
+        json!([{
+            "kind": "artifact",
+            "data": {
+                "artifact_id": artifact_id,
+                "title": title,
+                "name": name,
+                "mime": mime,
+                "version": version,
+                "blob_handle": blob_handle,
+            }
+        }]),
+    );
+    val
 }
 
 pub(crate) fn required_nonempty_str<'a>(
@@ -2902,6 +3220,27 @@ impl WorkspacePdfBody {
         &self.workspace
     }
 
+    /// Serves a Waist-2 `blob/get` request against the inner workspace body.
+    pub fn handle_blob_get(
+        &self,
+        params: &monoharness_body_sdk::BlobGetParams,
+    ) -> Result<monoharness_body_sdk::BlobGetResult, Waist2Error> {
+        self.workspace.handle_blob_get(params)
+    }
+
+    /// Serves a Waist-2 `blob/get` request and returns the inferred MIME type.
+    pub fn handle_blob_get_with_mime(
+        &self,
+        params: &monoharness_body_sdk::BlobGetParams,
+    ) -> Result<(monoharness_body_sdk::BlobGetResult, String), Waist2Error> {
+        self.workspace.handle_blob_get_with_mime(params)
+    }
+
+    /// Handles a subscribed host lifecycle event against the inner workspace body.
+    pub fn handle_event(&self, event: &str, payload: &Value) -> Result<Value, String> {
+        self.workspace.handle_event(event, payload)
+    }
+
     /// Returns the inner PDF body (always present; PDF capabilities are core).
     #[must_use]
     pub fn pdf(&self) -> Option<&PdfReaderBody> {
@@ -3015,7 +3354,11 @@ mod wave3_tests {
             Err("not used".to_owned())
         }
         fn put_blob(&self, bytes: &[u8], mime_type: Option<&str>) -> Result<String, String> {
-            Ok(format!("blob:{}:{}", bytes.len(), mime_type.unwrap_or("bin")))
+            Ok(format!(
+                "blob:{}:{}",
+                bytes.len(),
+                mime_type.unwrap_or("bin")
+            ))
         }
     }
 
@@ -3048,7 +3391,10 @@ mod wave3_tests {
                 &Audience::empty(),
             )
             .expect("long run must promote to background instead of blocking");
-        assert_eq!(res["promoted_to_bg"], true, "expected promotion payload: {res}");
+        assert_eq!(
+            res["promoted_to_bg"], true,
+            "expected promotion payload: {res}"
+        );
         assert_eq!(res["status"], "running_in_background");
         assert!(res["job_id"].as_str().is_some_and(|s| s.starts_with("bg-")));
         assert!(res["elapsed_ms"].as_u64().is_some());
@@ -3113,10 +3459,7 @@ mod wave3_tests {
         let pdf_path = actor_root.join("deliverable.pdf");
         fs::write(&pdf_path, b"%PDF-1.4\nhello").unwrap();
         let exported = body
-            .cap_export_blob(
-                &actor_root,
-                &json!({ "path": "deliverable.pdf" }),
-            )
+            .cap_export_blob(&actor_root, &json!({ "path": "deliverable.pdf" }))
             .expect("export_blob");
         assert_eq!(exported["mime"], "application/pdf");
         assert_eq!(exported["filename"], "deliverable.pdf");

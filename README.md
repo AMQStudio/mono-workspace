@@ -14,3 +14,14 @@ cargo build --release   # produces plugin-workspace
 Offline smoke (pure NDJSON on stdout): feed a `body/discover` JSON-RPC line on stdin.
 
 Config: `--root <path>` overrides the configured workspace root; `--body-id`, `--place` overrides available. PDF is toggled by `pdf_enabled` in `workspace.toml`; its settings live in the `[pdf]` section. Localized display copy lives in `plugin-metadata.json` (en + id). License: Apache-2.0.
+
+## Extension API manifest & UI bundle
+
+`mono.plugin.toml` declares `activation_events = ["on_startup"]`, capability metadata (`kind`, `spill`, `label`) for all 30 capabilities, event observation (`session.deleted`), and static UI contributions under `ui/`:
+
+- `chat_panels`: `artifacts` (`ui/artifacts.html`), `files` (`ui/files.html`)
+- `message_parts`: `artifact` (`ui/artifact-card.html`, namespaced by the host as `plugin:workspace/artifact`)
+- `composer_actions`: `attach_artifact` (`ui/attach-artifact.html`)
+
+The UI runs inside a sandboxed iframe (`allow-scripts`, no same-origin) and communicates with the host only via `postMessage` (`mono:invoke` / `mono:invoke_result`, `mono:context`, `mono:event`, `mono:open_panel`, `mono:insert_ref`, `mono:preview`), verifying `event.source === window.parent` on every inbound message. Downloads use `GET /api/plugins/workspace/blob/{handle}`, served by the inbound Waist-2 `blob/get` method (`ws/<actor>/<rel_path>` and `artifact/<actor>/<id>`).
+

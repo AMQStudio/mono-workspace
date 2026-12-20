@@ -1,0 +1,178 @@
+activation_events = ["on_startup"]
+
+[[contributes.ui.chat_panels]]
+id = "artifacts"
+title = "Artifacts"
+entry = "artifacts.html"
+icon = "layers"
+
+[[contributes.ui.chat_panels]]
+id = "files"
+title = "Files"
+entry = "files.html"
+icon = "folder"
+
+[[contributes.ui.message_parts]]
+id = "artifact"
+title = "Artifact"
+entry = "artifact-card.html"
+icon = "file-code"
+
+[[contributes.ui.composer_actions]]
+id = "attach_artifact"
+title = "Attach Artifact"
+entry = "attach-artifact.html"
+icon = "paperclip"
+
+[contributes.events]
+observe = ["session.deleted"]
+
+[contributes.capabilities."workspace.read"]
+kind = "read"
+spill = true
+label = "Read Files"
+
+[contributes.capabilities."workspace.write"]
+kind = "write"
+spill = false
+label = "Write Files"
+
+[contributes.capabilities."workspace.edit"]
+kind = "write"
+spill = false
+label = "Edit Files"
+
+[contributes.capabilities."workspace.grep"]
+kind = "read"
+spill = true
+label = "Search File Contents"
+
+[contributes.capabilities."workspace.glob"]
+kind = "read"
+spill = true
+label = "Find Files"
+
+[contributes.capabilities."workspace.run"]
+kind = "exec"
+spill = true
+label = "Run Commands"
+
+[contributes.capabilities."workspace.bg_status"]
+kind = "read"
+spill = false
+label = "Background Command Status"
+
+[contributes.capabilities."workspace.bg_kill"]
+kind = "write"
+spill = false
+label = "Stop Background Command"
+
+[contributes.capabilities."workspace.env_info"]
+kind = "read"
+spill = false
+label = "Inspect Environment"
+
+[contributes.capabilities."workspace.list_dir"]
+kind = "read"
+spill = false
+label = "List Directory"
+
+[contributes.capabilities."workspace.mkdir"]
+kind = "write"
+spill = false
+label = "Create Directory"
+
+[contributes.capabilities."workspace.rename"]
+kind = "write"
+spill = false
+label = "Rename or Move Files"
+
+[contributes.capabilities."workspace.delete"]
+kind = "write"
+spill = false
+label = "Delete Files or Directories"
+
+[contributes.capabilities."workspace.read_binary"]
+kind = "read"
+spill = true
+label = "Read Binary File"
+
+[contributes.capabilities."workspace.write_binary"]
+kind = "write"
+spill = false
+label = "Write Binary File"
+
+[contributes.capabilities."workspace.stage_blob"]
+kind = "write"
+spill = false
+label = "Stage Attachment Blob"
+
+[contributes.capabilities."workspace.export_blob"]
+kind = "write"
+spill = false
+label = "Export Attachment Blob"
+
+[contributes.capabilities."pdf.index"]
+kind = "write"
+spill = false
+label = "Index PDFs"
+
+[contributes.capabilities."pdf.search"]
+kind = "read"
+spill = true
+label = "Search in PDFs"
+
+[contributes.capabilities."pdf.read_page"]
+kind = "read"
+spill = true
+label = "Read PDF Pages"
+
+[contributes.capabilities."pdf.list"]
+kind = "read"
+spill = false
+label = "List PDFs"
+
+[contributes.capabilities."pdf.delete"]
+kind = "write"
+spill = false
+label = "Delete PDFs"
+
+[contributes.capabilities."artifact.list"]
+kind = "read"
+spill = false
+label = "List Artifacts"
+
+[contributes.capabilities."artifact.get"]
+kind = "read"
+spill = true
+label = "Get Artifact"
+
+[contributes.capabilities."artifact.write"]
+kind = "write"
+spill = false
+label = "Write Artifact"
+
+[contributes.capabilities."artifact.version"]
+kind = "write"
+spill = false
+label = "Add Artifact Version"
+
+[contributes.capabilities."artifact.rename"]
+kind = "write"
+spill = false
+label = "Rename Artifact"
+
+[contributes.capabilities."artifact.pin"]
+kind = "write"
+spill = false
+label = "Pin Artifact"
+
+[contributes.capabilities."artifact.delete"]
+kind = "write"
+spill = false
+label = "Delete Artifact"
+
+[contributes.capabilities."artifact.preview_info"]
+kind = "read"
+spill = false
+label = "Get Artifact Preview Info"

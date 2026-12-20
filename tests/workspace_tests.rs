@@ -9,9 +9,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use monoharness_body_kit::PersistentBodyRuntime;
 use monoharness_body_sdk::{
-    ActionExecuteParams, ActionExecuteResult, ActionId, ActorId, Audience, BodyDiscoverParams,
-    BodyHandler, CapabilityId, OpaquePayload, PlaceId, ReceiptOutcome, Waist2ErrorCode,
-    Waist2Headers,
+    ActionExecuteParams, ActionExecuteResult, ActionId, ActorId, Audience, BlobGetParams,
+    BodyDiscoverParams, BodyHandler, CapabilityId, OpaquePayload, PlaceId, ReceiptOutcome,
+    Waist2ErrorCode, Waist2Headers,
 };
 use plugin_workspace::config::{EnvironmentMode, WorkspaceConfig};
 use plugin_workspace::{DEFAULT_PLACE_ID, WorkspaceBody};
@@ -2571,4 +2571,175 @@ fn workspace_run_bg_status_kill_and_actor_isolation() {
     let killed_json = parse_detail(&killed);
     assert_eq!(killed_json["ok"], true);
     assert_eq!(killed_json["status"], "killed");
+}
+
+#[test]
+fn server_returns_resolvable_blob_handles_for_list_dir_and_artifacts() {
+    let tmp = TempDir::new().unwrap();
+    let mut body = WorkspaceBody::with_config(WorkspaceConfig::default())
+        .with_workspace_root(tmp.path())
+        .with_rbac_enabled(false);
+
+    let mkdir_res = exec_cap(
+        &mut body,
+        "bh-mkdir",
+        "workspace.mkdir",
+        "owner",
+        json!({ "path": "docs" }),
+    );
+    assert_eq!(
+        mkdir_res.receipt.as_ref().unwrap().outcome,
+        ReceiptOutcome::Done
+    );
+
+    let write_res = exec_cap(
+        &mut body,
+        "bh-write",
+        "workspace.write",
+        "owner",
+        json!({ "path": "docs/hello.txt", "text": "hello blob" }),
+    );
+    assert_eq!(
+        write_res.receipt.as_ref().unwrap().outcome,
+        ReceiptOutcome::Done
+    );
+
+    // 1. workspace.list_dir root: dir has no blob_handle.
+    let root_list = exec_cap(
+        &mut body,
+        "bh-list-root",
+        "workspace.list_dir",
+        "owner",
+        json!({ "path": "" }),
+    );
+    assert_eq!(
+        root_list.receipt.as_ref().unwrap().outcome,
+        ReceiptOutcome::Done
+    );
+    let root_entries = parse_detail(&root_list)["entries"]
+        .as_array()
+        .cloned()
+        .expect("entries array");
+    let docs_entry = root_entries
+        .iter()
+        .find(|e| e["name"] == "docs")
+        .expect("docs dir entry");
+    assert_eq!(docs_entry["kind"], "dir");
+    assert!(
+        docs_entry.get("blob_handle").is_none(),
+        "dir entries must not have blob_handle: {docs_entry}"
+    );
+
+    // 2. workspace.list_dir docs: file has ws/owner/docs/hello.txt resolvable by handle_blob_get.
+    let docs_list = exec_cap(
+        &mut body,
+        "bh-list-docs",
+        "workspace.list_dir",
+        "owner",
+        json!({ "path": "docs" }),
+    );
+    assert_eq!(
+        docs_list.receipt.as_ref().unwrap().outcome,
+        ReceiptOutcome::Done
+    );
+    let docs_entries = parse_detail(&docs_list)["entries"]
+        .as_array()
+        .cloned()
+        .expect("entries array");
+    let file_entry = docs_entries
+        .iter()
+        .find(|e| e["name"] == "hello.txt")
+        .expect("hello.txt entry");
+    let file_handle = file_entry["blob_handle"]
+        .as_str()
+        .expect("file entry must have blob_handle");
+    assert_eq!(file_handle, "ws/owner/docs/hello.txt");
+    let file_blob = body
+        .handle_blob_get(&BlobGetParams {
+            headers: Waist2Headers::new("bh-get-file"),
+            blob_ref: file_handle.to_owned(),
+            expected_sha256: None,
+        })
+        .expect("handle_blob_get resolves list_dir blob_handle");
+    assert_eq!(file_blob.byte_len, "hello blob".len() as u64);
+
+    // 3. artifact.write / artifact.list / artifact.get all carry resolvable blob_handle.
+    let art_write = exec_cap(
+        &mut body,
+        "bh-art-write",
+        "artifact.write",
+        "owner",
+        json!({
+            "title": "Notes",
+            "content": "# Notes",
+            "mime_type": "text/markdown"
+        }),
+    );
+    assert_eq!(
+        art_write.receipt.as_ref().unwrap().outcome,
+        ReceiptOutcome::Done
+    );
+    let written = parse_detail(&art_write);
+    let art_id = written["id"].as_str().expect("artifact id");
+    let written_handle = written["blob_handle"]
+        .as_str()
+        .expect("artifact.write blob_handle");
+    assert_eq!(written_handle, format!("ws/owner/.artifacts/{art_id}.json"));
+
+    let art_list = exec_cap(
+        &mut body,
+        "bh-art-list",
+        "artifact.list",
+        "owner",
+        json!({}),
+    );
+    assert_eq!(
+        art_list.receipt.as_ref().unwrap().outcome,
+        ReceiptOutcome::Done
+    );
+    let listed_items = parse_detail(&art_list)["artifacts"]
+        .as_array()
+        .cloned()
+        .expect("artifacts array");
+    let listed_art = listed_items
+        .iter()
+        .find(|a| a["id"] == art_id)
+        .expect("listed artifact");
+    let list_handle = listed_art["blob_handle"]
+        .as_str()
+        .expect("artifact.list item must have blob_handle");
+    assert_eq!(list_handle, written_handle);
+    let list_blob = body
+        .handle_blob_get(&BlobGetParams {
+            headers: Waist2Headers::new("bh-get-art-list"),
+            blob_ref: list_handle.to_owned(),
+            expected_sha256: None,
+        })
+        .expect("handle_blob_get resolves artifact.list blob_handle");
+    assert!(list_blob.byte_len > 0);
+
+    let art_get = exec_cap(
+        &mut body,
+        "bh-art-get",
+        "artifact.get",
+        "owner",
+        json!({ "id": art_id }),
+    );
+    assert_eq!(
+        art_get.receipt.as_ref().unwrap().outcome,
+        ReceiptOutcome::Done
+    );
+    let get_handle = parse_detail(&art_get)["blob_handle"]
+        .as_str()
+        .map(ToOwned::to_owned)
+        .expect("artifact.get must have blob_handle");
+    assert_eq!(get_handle, written_handle);
+    let get_blob = body
+        .handle_blob_get(&BlobGetParams {
+            headers: Waist2Headers::new("bh-get-art-get"),
+            blob_ref: get_handle,
+            expected_sha256: None,
+        })
+        .expect("handle_blob_get resolves artifact.get blob_handle");
+    assert!(get_blob.byte_len > 0);
 }

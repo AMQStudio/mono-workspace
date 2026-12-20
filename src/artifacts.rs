@@ -1715,6 +1715,50 @@ pub(crate) fn delete_artifact(actor_root: &Path, payload: &Value) -> Result<Valu
     Ok(json!({ "ok": true, "id": id }))
 }
 
+/// Deletes every artifact belonging to `place` (session) inside `actor_root`.
+/// When `soul_id_filter` is `Some(sid)`, artifacts that carry a different explicit
+/// `soul_id` are preserved; artifacts without a `soul_id` still match by `place`.
+/// Returns the deleted artifact IDs.
+pub(crate) fn delete_session_artifacts(
+    actor_root: &Path,
+    place: &str,
+    soul_id_filter: Option<&str>,
+    max_file_bytes: u64,
+) -> Result<Vec<String>, OpError> {
+    let place = place.trim();
+    if place.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut deleted = Vec::new();
+    for (path, art) in load_artifacts_in_dir(actor_root, max_file_bytes)? {
+        if art.place.as_deref() != Some(place) {
+            continue;
+        }
+        if let (Some(filter), Some(art_soul)) = (soul_id_filter, art.soul_id.as_deref())
+            && art_soul != filter
+        {
+            continue;
+        }
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(
+                    SandboxError::Io(format!("failed to stat artifact '{}': {e}", art.id)).into(),
+                );
+            }
+        };
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            continue;
+        }
+        fs::remove_file(&path).map_err(|e| {
+            SandboxError::Io(format!("failed to delete artifact '{}': {e}", art.id))
+        })?;
+        deleted.push(art.id);
+    }
+    Ok(deleted)
+}
+
 /// Implements `artifact.version`: appends a 1-based revision to an existing artifact.
 pub(crate) fn version_artifact(
     actor_root: &Path,
