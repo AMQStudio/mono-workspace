@@ -381,7 +381,9 @@ fn main() {
     });
 
     while let Ok(line) = req_rx.recv() {
-        if let Some(reply) = runtime.dispatch_line(&line, &mut body) {
+        let reply = try_handle_extension_rpc(&line, &body)
+            .or_else(|| runtime.dispatch_line(&line, &mut body));
+        if let Some(reply) = reply {
             let Ok(mut out) = stdout.lock() else {
                 break;
             };
@@ -393,4 +395,62 @@ fn main() {
 
     body.workspace().shutdown_bg_jobs();
     let _ = reader_handle.join();
+}
+
+/// Intercepts extension-API JSON-RPC requests (`blob/get` and subscribed `event/notify`
+/// frames) before falling back to the standard Waist-2 `PersistentBodyRuntime` dispatch.
+fn try_handle_extension_rpc(line: &str, body: &WorkspacePdfBody) -> Option<String> {
+    let frame: Value = serde_json::from_str(line).ok()?;
+    let method = frame.get("method")?.as_str()?;
+    let id = frame
+        .get("id")
+        .and_then(|v| serde_json::from_value::<RpcId>(v.clone()).ok());
+    let params = frame.get("params").cloned().unwrap_or(Value::Null);
+
+    match method {
+        "blob/get" => {
+            let id = id?;
+            let resp: Waist2Response<Value> =
+                match serde_json::from_value::<monoharness_body_sdk::BlobGetParams>(params) {
+                    Ok(p) => match body.handle_blob_get(&p) {
+                        Ok(res) => match serde_json::to_value(res) {
+                            Ok(val) => Waist2Response::ok(Some(id), val),
+                            Err(e) => Waist2Response::err(
+                                Some(id),
+                                monoharness_body_sdk::Waist2Error::invalid_receipt_transition(
+                                    format!("failed to encode blob/get result: {e}"),
+                                ),
+                            ),
+                        },
+                        Err(err) => Waist2Response::err(Some(id), err),
+                    },
+                    Err(e) => Waist2Response::err(
+                        Some(id),
+                        monoharness_body_sdk::Waist2Error::invalid_receipt_transition(format!(
+                            "invalid blob/get params: {e}"
+                        )),
+                    ),
+                };
+            serde_json::to_string(&resp).ok()
+        }
+        "event/notify" | "event/deliver" | "plugin/event" => {
+            let event = params
+                .get("event")
+                .or_else(|| params.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let payload = params.get("payload").unwrap_or(&params);
+            let result = body.handle_event(event, payload);
+            let id = id?;
+            let resp: Waist2Response<Value> = match result {
+                Ok(val) => Waist2Response::ok(Some(id), val),
+                Err(msg) => Waist2Response::err(
+                    Some(id),
+                    monoharness_body_sdk::Waist2Error::invalid_receipt_transition(msg),
+                ),
+            };
+            serde_json::to_string(&resp).ok()
+        }
+        _ => None,
+    }
 }

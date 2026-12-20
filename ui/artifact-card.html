@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Artifact Card</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body class="inline-card">
+  <div id="root"></div>
+  <script src="bridge.js"></script>
+  <script>
+    (function () {
+      "use strict";
+      const B = window.MonoBridge;
+      const el = B.el;
+      const root = document.getElementById("root");
+
+      function render(part) {
+        if (!part || typeof part !== "object") {
+          root.replaceChildren();
+          return;
+        }
+        const id = part.id || "";
+        const title = part.title || part.name || id || "Artifact";
+        const kind = part.kind || part.ext || "artifact";
+        const handle = part.path
+          ? ("ws/" + B.actorKey() + "/" + part.path)
+          : ("artifact/" + B.actorKey() + "/" + id);
+        const url = B.blobUrl(handle);
+
+        const card = el("div", { className: "card" }, [
+          el("div", { className: "card-main" }, [
+            el("div", { className: "title", text: title }),
+            el("div", { className: "meta" }, [
+              el("span", { className: "badge", text: String(kind).toUpperCase() }),
+              part.size_bytes != null ? el("span", { text: " · " + B.formatBytes(part.size_bytes) }) : null
+            ])
+          ]),
+          el("div", { className: "actions" }, [
+            el("button", {
+              type: "button",
+              text: B.t("preview"),
+              onClick: function () {
+                B.preview({
+                  kind: part.path ? "file" : "artifact",
+                  id: id,
+                  path: part.path,
+                  title: title,
+                  mime: part.mime || part.mime_type,
+                  url: url
+                });
+              }
+            }),
+            el("button", {
+              type: "button",
+              text: B.t("openInArtifacts"),
+              onClick: function () {
+                B.openPanel("artifacts", { artifact_id: id });
+              }
+            }),
+            el("button", {
+              type: "button",
+              text: B.t("download"),
+              onClick: function () { B.downloadHandle(handle, title); }
+            })
+          ])
+        ]);
+        root.replaceChildren(card);
+      }
+
+      B.onContext(function (ctx) {
+        render(ctx.part || ctx.data);
+      });
+      B.onEvent(function (ev) {
+        if (ev.name === "part:update") render(ev.payload);
+      });
+    })();
+  </script>
+</body>
+</html>

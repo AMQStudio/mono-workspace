@@ -73,7 +73,8 @@ jobs:
           STAGE="mono-workspace-${TAG}-${TARGET}"
           mkdir -p "${STAGE}"
           cp "mono-workspace/target/${TARGET}/release/plugin-workspace" "${STAGE}/plugin-workspace"
-          cp mono-workspace/LICENSE mono-workspace/README.md "${STAGE}/"
+          cp mono-workspace/LICENSE mono-workspace/README.md mono-workspace/mono.plugin.toml "${STAGE}/"
+          cp -r mono-workspace/ui "${STAGE}/ui"
           tar -czf "${STAGE}.tar.gz" "${STAGE}"
           sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
           {
@@ -93,7 +94,8 @@ jobs:
           $stage = "mono-workspace-$tag-$env:TARGET"
           New-Item -ItemType Directory -Path $stage -Force | Out-Null
           Copy-Item "mono-workspace\target\$env:TARGET\release\plugin-workspace.exe" "$stage\plugin-workspace.exe"
-          Copy-Item mono-workspace\LICENSE, mono-workspace\README.md "$stage\"
+          Copy-Item mono-workspace\LICENSE, mono-workspace\README.md, mono-workspace\mono.plugin.toml "$stage\"
+          Copy-Item -Recurse mono-workspace\ui "$stage\ui"
           Compress-Archive -Path $stage -DestinationPath "$stage.zip" -Force
           $hash = (Get-FileHash -Path "$stage.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $stage.zip" | Set-Content -Path "$stage.zip.sha256" -NoNewline
