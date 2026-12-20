@@ -197,3 +197,17 @@ textarea {
   margin: 0;
   padding: 8px 10px;
 }
+
+.search-wrap {
+  padding: 8px 8px 0;
+}
+
+.hint {
+  padding: 8px 10px 0;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.clickable {
+  cursor: pointer;
+}

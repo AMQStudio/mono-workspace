@@ -412,9 +412,15 @@ fn try_handle_extension_rpc(line: &str, body: &WorkspacePdfBody) -> Option<Strin
             let id = id?;
             let resp: Waist2Response<Value> =
                 match serde_json::from_value::<monoharness_body_sdk::BlobGetParams>(params) {
-                    Ok(p) => match body.handle_blob_get(&p) {
-                        Ok(res) => match serde_json::to_value(res) {
-                            Ok(val) => Waist2Response::ok(Some(id), val),
+                    Ok(p) => match body.handle_blob_get_with_mime(&p) {
+                        Ok((res, mime)) => match serde_json::to_value(res) {
+                            Ok(mut val) => {
+                                if let Some(obj) = val.as_object_mut() {
+                                    obj.insert("content_type".to_owned(), Value::String(mime.clone()));
+                                    obj.insert("mime".to_owned(), Value::String(mime));
+                                }
+                                Waist2Response::ok(Some(id), val)
+                            }
                             Err(e) => Waist2Response::err(
                                 Some(id),
                                 monoharness_body_sdk::Waist2Error::invalid_receipt_transition(

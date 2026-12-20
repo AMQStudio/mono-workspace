@@ -172,10 +172,18 @@ impl WorkspaceBody {
         &self,
         params: &monoharness_body_sdk::BlobGetParams,
     ) -> Result<monoharness_body_sdk::BlobGetResult, Waist2Error> {
+        self.handle_blob_get_with_mime(params).map(|(res, _)| res)
+    }
+
+    /// Serves a Waist-2 `blob/get` request and also returns the inferred MIME type.
+    pub fn handle_blob_get_with_mime(
+        &self,
+        params: &monoharness_body_sdk::BlobGetParams,
+    ) -> Result<(monoharness_body_sdk::BlobGetResult, String), Waist2Error> {
         use monoharness_body_sdk::{BlobGetResult, OpaquePayload, sha256_hex};
 
         let handle = params.blob_ref.trim();
-        let bytes = if let Some(rest) = handle.strip_prefix("ws/") {
+        let (bytes, mime) = if let Some(rest) = handle.strip_prefix("ws/") {
             let (raw_actor, rel_path) = rest.split_once('/').ok_or_else(|| {
                 Waist2Error::invalid_receipt_transition(format!(
                     "invalid workspace blob handle '{handle}'"
@@ -214,11 +222,13 @@ impl WorkspaceBody {
                     self.config.max_file_bytes
                 )));
             }
-            fs::read(&target).map_err(|e| {
+            let bytes = fs::read(&target).map_err(|e| {
                 Waist2Error::invalid_receipt_transition(format!(
                     "failed to read blob '{handle}': {e}"
                 ))
-            })?
+            })?;
+            let mime = sandbox::infer_mime_type(rel_path).to_owned();
+            (bytes, mime)
         } else if let Some(rest) = handle.strip_prefix("artifact/") {
             let (raw_actor, raw_id) = rest.split_once('/').ok_or_else(|| {
                 Waist2Error::invalid_receipt_transition(format!(
@@ -242,7 +252,14 @@ impl WorkspaceBody {
                 .get("content")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            content.as_bytes().to_vec()
+            let mime = art_json
+                .get("mime_type")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("text/plain")
+                .to_owned();
+            (content.as_bytes().to_vec(), mime)
         } else {
             return Err(Waist2Error::invalid_receipt_transition(format!(
                 "unsupported blob handle '{handle}'"
@@ -256,12 +273,15 @@ impl WorkspaceBody {
             return Err(Waist2Error::hash_mismatch(expected, &actual_sha));
         }
 
-        Ok(BlobGetResult {
-            blob_ref: handle.to_owned(),
-            sha256: actual_sha,
-            byte_len: bytes.len() as u64,
-            bytes: Some(OpaquePayload::from_bytes(bytes)),
-        })
+        Ok((
+            BlobGetResult {
+                blob_ref: handle.to_owned(),
+                sha256: actual_sha,
+                byte_len: bytes.len() as u64,
+                bytes: Some(OpaquePayload::from_bytes(bytes)),
+            },
+            mime,
+        ))
     }
 
     /// Handles a subscribed host lifecycle event (e.g. `session.deleted`).
@@ -280,18 +300,16 @@ impl WorkspaceBody {
                 "session.deleted requires non-empty 'place' or 'session_place'".to_owned()
             })?;
 
-        let actor_filter = payload
+        let soul_id_filter = payload
             .get("soul_id")
             .or_else(|| payload.get("actor_id"))
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(sandbox::sanitize_actor_key);
+            .filter(|s| !s.is_empty());
 
-        let actor_roots: Vec<PathBuf> = if let Some(key) = actor_filter {
-            let dir = self.workspace_root.join(key);
-            if dir.is_dir() { vec![dir] } else { Vec::new() }
-        } else if self.workspace_root.is_dir() {
+        // Scan all actor directories under workspace_root because artifact.write keys
+        // directories by resolved actor/audience, which may differ from `soul_id`.
+        let actor_roots: Vec<PathBuf> = if self.workspace_root.is_dir() {
             fs::read_dir(&self.workspace_root)
                 .map_err(|e| format!("failed to scan workspace root: {e}"))?
                 .filter_map(Result::ok)
@@ -304,9 +322,13 @@ impl WorkspaceBody {
 
         let mut deleted_ids = Vec::new();
         for actor_root in actor_roots {
-            let ids =
-                artifacts::delete_session_artifacts(&actor_root, place, self.config.max_file_bytes)
-                    .map_err(|e| e.detail)?;
+            let ids = artifacts::delete_session_artifacts(
+                &actor_root,
+                place,
+                soul_id_filter,
+                self.config.max_file_bytes,
+            )
+            .map_err(|e| e.detail)?;
             deleted_ids.extend(ids);
         }
 
@@ -1020,28 +1042,32 @@ impl WorkspaceBody {
                 self.config.max_file_bytes,
                 quota_bytes,
                 self.current_timestamp_ms(),
-            ),
+            )
+            .map(|val| attach_artifact_ui_parts(val, &actor_key)),
             "artifact.version" => artifacts::version_artifact(
                 &actor_root,
                 payload,
                 self.config.max_file_bytes,
                 quota_bytes,
                 self.current_timestamp_ms(),
-            ),
+            )
+            .map(|val| attach_artifact_ui_parts(val, &actor_key)),
             "artifact.rename" => artifacts::rename_artifact(
                 &actor_root,
                 payload,
                 self.config.max_file_bytes,
                 quota_bytes,
                 self.current_timestamp_ms(),
-            ),
+            )
+            .map(|val| attach_artifact_ui_parts(val, &actor_key)),
             "artifact.pin" => artifacts::pin_artifact(
                 &actor_root,
                 payload,
                 self.config.max_file_bytes,
                 quota_bytes,
                 self.current_timestamp_ms(),
-            ),
+            )
+            .map(|val| attach_artifact_ui_parts(val, &actor_key)),
             "artifact.delete" => artifacts::delete_artifact(&actor_root, payload),
             "artifact.preview_info" => {
                 artifacts::preview_artifact(&actor_root, payload, self.config.max_file_bytes)
@@ -2631,6 +2657,63 @@ fn tail_str(text: &str) -> String {
         .collect()
 }
 
+fn attach_artifact_ui_parts(mut val: Value, actor_key: &str) -> Value {
+    let Some(obj) = val.as_object_mut() else {
+        return val;
+    };
+    let artifact_id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let title = obj
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or(&artifact_id)
+        .to_owned();
+    let source_path = obj
+        .get("source_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let name = source_path
+        .as_deref()
+        .and_then(|p| Path::new(p).file_name().and_then(|n| n.to_str()))
+        .unwrap_or(&title)
+        .to_owned();
+    let mime = obj
+        .get("mime_type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("application/octet-stream")
+        .to_owned();
+    let version = obj
+        .get("current_version")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
+    let rel_path = source_path.unwrap_or_else(|| format!(".artifacts/{artifact_id}.json"));
+    let blob_handle = format!("ws/{actor_key}/{rel_path}");
+
+    obj.insert("blob_handle".to_owned(), Value::String(blob_handle.clone()));
+    obj.insert(
+        "ui_parts".to_owned(),
+        json!([{
+            "kind": "artifact",
+            "data": {
+                "artifact_id": artifact_id,
+                "title": title,
+                "name": name,
+                "mime": mime,
+                "version": version,
+                "blob_handle": blob_handle,
+            }
+        }]),
+    );
+    val
+}
+
 pub(crate) fn required_nonempty_str<'a>(
     payload: &'a Value,
     field: &str,
@@ -3095,6 +3178,14 @@ impl WorkspacePdfBody {
         params: &monoharness_body_sdk::BlobGetParams,
     ) -> Result<monoharness_body_sdk::BlobGetResult, Waist2Error> {
         self.workspace.handle_blob_get(params)
+    }
+
+    /// Serves a Waist-2 `blob/get` request and returns the inferred MIME type.
+    pub fn handle_blob_get_with_mime(
+        &self,
+        params: &monoharness_body_sdk::BlobGetParams,
+    ) -> Result<(monoharness_body_sdk::BlobGetResult, String), Waist2Error> {
+        self.workspace.handle_blob_get_with_mime(params)
     }
 
     /// Handles a subscribed host lifecycle event against the inner workspace body.

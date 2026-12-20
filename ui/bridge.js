@@ -73,6 +73,7 @@
   };
 
   let seq = 1;
+  let pinnedOrigin = null;
   const pending = new Map();
   const contextListeners = new Set();
   const eventListeners = new Set();
@@ -91,56 +92,71 @@
     }
   }
 
+  function applyThemeMessage(msg) {
+    const next =
+      (typeof msg.theme === "string" && msg.theme) ||
+      (msg.payload && typeof msg.payload.theme === "string" && msg.payload.theme) ||
+      (typeof msg.mode === "string" && msg.mode) ||
+      (msg.dark === true ? "dark" : msg.dark === false ? "light" : "");
+    if (!next) return;
+    ctx.theme = next;
+    applyTheme(next);
+  }
+
   function normalizeContext(raw) {
     if (!raw || typeof raw !== "object") return;
-    ctx = Object.assign({}, ctx, raw);
-    if (!ctx.session_place && raw.place) ctx.session_place = String(raw.place);
-    if (!ctx.session_place && raw.session_id) ctx.session_place = String(raw.session_id);
-    if (!ctx.soul_id && raw.soulId) ctx.soul_id = String(raw.soulId);
+    if (raw.soul_id !== undefined) ctx.soul_id = String(raw.soul_id || "");
+    if (raw.session_place !== undefined) ctx.session_place = String(raw.session_place || "");
+    if (raw.locale !== undefined) ctx.locale = String(raw.locale || "en");
+    if (raw.theme !== undefined) ctx.theme = String(raw.theme || "light");
+    if (raw.part !== undefined) ctx.part = raw.part;
     if (!ctx.locale) ctx.locale = "en";
     applyTheme(ctx.theme);
   }
 
-  const HOST_ORIGIN = (function () {
-    try {
-      const origin =
-        (location.ancestorOrigins && location.ancestorOrigins[0]) ||
-        (document.referrer ? new URL(document.referrer).origin : "");
-      return origin && origin !== "null" ? origin : null;
-    } catch (_err) {
-      return null;
-    }
-  })();
-
   window.addEventListener("message", function (event) {
-    // Sonar S2819: only trust messages from the embedding host window and origin.
-    if (!HOST_ORIGIN || event.source !== window.parent || event.origin !== HOST_ORIGIN) return;
+    if (event.source !== window.parent) return;
     const msg = event.data;
     if (!msg || typeof msg !== "object" || typeof msg.type !== "string") return;
 
+    // Under sandbox without allow-same-origin and referrerPolicy="no-referrer",
+    // pin the host origin from the first mono:theme or mono:context message.
+    if (pinnedOrigin === null) {
+      if (msg.type !== "mono:theme" && msg.type !== "mono:context") return;
+      if (typeof event.origin !== "string" || !event.origin) return;
+      pinnedOrigin = event.origin;
+    } else if (event.origin !== pinnedOrigin) {
+      return;
+    }
+
+    if (msg.type === "mono:theme") {
+      applyThemeMessage(msg);
+      return;
+    }
+
     if (msg.type === "mono:context") {
-      normalizeContext(msg.payload || msg.context || msg);
+      normalizeContext(msg);
       contextListeners.forEach(function (cb) { cb(ctx); });
       return;
     }
 
     if (msg.type === "mono:invoke_result") {
-      const id = msg.request_id || msg.id;
+      const id = msg.reqId;
       const entry = pending.get(id);
       if (!entry) return;
       pending.delete(id);
-      if (msg.error || msg.ok === false) {
+      if (msg.ok === false || msg.error) {
         const message = (msg.error && msg.error.message) || msg.error || t("errorGeneric");
         entry.reject(new Error(String(message)));
       } else {
-        entry.resolve(msg.result !== undefined ? msg.result : msg.payload);
+        entry.resolve(msg.result);
       }
       return;
     }
 
     if (msg.type === "mono:event") {
       const ev = {
-        name: msg.event || msg.name || "",
+        name: msg.event || "",
         payload: msg.payload || {}
       };
       eventListeners.forEach(function (cb) { cb(ev); });
@@ -148,19 +164,24 @@
   });
 
   function postToHost(msg) {
-    if (!HOST_ORIGIN) return;
-    window.parent.postMessage(msg, HOST_ORIGIN);
+    if (pinnedOrigin === null) return false;
+    window.parent.postMessage(msg, pinnedOrigin);
+    return true;
   }
 
-  function invoke(capability, args) {
-    const requestId = "ws-ui-" + Date.now() + "-" + (seq++);
+  function invoke(capability, payload) {
+    const reqId = "ws-ui-" + Date.now() + "-" + (seq++);
     return new Promise(function (resolve, reject) {
-      pending.set(requestId, { resolve: resolve, reject: reject });
+      if (pinnedOrigin === null) {
+        reject(new Error("Host origin not pinned yet."));
+        return;
+      }
+      pending.set(reqId, { resolve: resolve, reject: reject });
       postToHost({
         type: "mono:invoke",
-        request_id: requestId,
+        reqId: reqId,
         capability: capability,
-        args: args || {}
+        payload: payload || {}
       });
     });
   }
@@ -198,14 +219,14 @@
 
   window.MonoBridge = {
     invoke: invoke,
-    openPanel: function (panelId, data) {
-      postToHost({ type: "mono:open_panel", panel_id: panelId, data: data || {} });
+    openPanel: function (panelId) {
+      postToHost({ type: "mono:open_panel", panelId: panelId });
     },
     insertRef: function (ref) {
       postToHost({ type: "mono:insert_ref", ref: ref });
     },
-    preview: function (item) {
-      postToHost({ type: "mono:preview", item: item });
+    preview: function (preview) {
+      postToHost({ type: "mono:preview", preview: preview });
     },
     blobUrl: blobUrl,
     downloadHandle: downloadHandle,
