@@ -1032,9 +1032,11 @@ impl WorkspaceBody {
         match cap {
             "artifact.list" => {
                 artifacts::list_artifacts(&actor_root, payload, self.config.max_file_bytes)
+                    .map(|val| attach_artifact_list_blob_handles(val, &actor_key))
             }
             "artifact.get" => {
                 artifacts::get_artifact(&actor_root, payload, self.config.max_file_bytes)
+                    .map(|val| attach_artifact_blob_handle(val, &actor_key))
             }
             "artifact.write" => artifacts::write_artifact(
                 &actor_root,
@@ -1074,7 +1076,7 @@ impl WorkspaceBody {
             }
             "workspace.stage_blob" => self.cap_stage_blob(&actor_root, payload, quota_bytes),
             "workspace.export_blob" => self.cap_export_blob(&actor_root, payload),
-            "workspace.list_dir" => self.cap_list_dir(&actor_root, payload),
+            "workspace.list_dir" => self.cap_list_dir(&actor_key, &actor_root, payload),
             "workspace.mkdir" => self.cap_mkdir(&actor_root, payload),
             "workspace.rename" => self.cap_rename(&actor_root, payload),
             "workspace.delete" => self.cap_delete(&actor_root, payload),
@@ -1773,7 +1775,12 @@ impl WorkspaceBody {
         }))
     }
 
-    fn cap_list_dir(&self, actor_root: &Path, payload: &Value) -> Result<Value, OpError> {
+    fn cap_list_dir(
+        &self,
+        actor_key: &str,
+        actor_root: &Path,
+        payload: &Value,
+    ) -> Result<Value, OpError> {
         let raw_path = payload
             .get("path")
             .and_then(Value::as_str)
@@ -1846,14 +1853,23 @@ impl WorkspaceBody {
             } else {
                 continue;
             };
-            let row = json!({
+            let rel_path = display_relative(actor_root, &entry_path);
+            let mut row = json!({
                 "name": name,
-                "path": display_relative(actor_root, &entry_path),
+                "path": rel_path,
                 "kind": kind,
                 "size_bytes": size_bytes,
                 "modified_ms": metadata_modified_ms(&entry_meta),
                 "mime": mime,
             });
+            if !is_dir
+                && let Some(obj) = row.as_object_mut()
+            {
+                obj.insert(
+                    "blob_handle".to_owned(),
+                    Value::String(format!("ws/{actor_key}/{rel_path}")),
+                );
+            }
             rows.push((!is_dir, name, row));
         }
 
@@ -2657,6 +2673,39 @@ fn tail_str(text: &str) -> String {
         .collect()
 }
 
+fn artifact_blob_handle(obj: &serde_json::Map<String, Value>, actor_key: &str) -> String {
+    let artifact_id = obj.get("id").and_then(Value::as_str).unwrap_or("");
+    let source_path = obj
+        .get("source_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let rel_path = source_path
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!(".artifacts/{artifact_id}.json"));
+    format!("ws/{actor_key}/{rel_path}")
+}
+
+fn attach_artifact_blob_handle(mut val: Value, actor_key: &str) -> Value {
+    if let Some(obj) = val.as_object_mut() {
+        let blob_handle = artifact_blob_handle(obj, actor_key);
+        obj.insert("blob_handle".to_owned(), Value::String(blob_handle));
+    }
+    val
+}
+
+fn attach_artifact_list_blob_handles(mut val: Value, actor_key: &str) -> Value {
+    if let Some(list) = val.get_mut("artifacts").and_then(Value::as_array_mut) {
+        for item in list {
+            if let Some(obj) = item.as_object_mut() {
+                let blob_handle = artifact_blob_handle(obj, actor_key);
+                obj.insert("blob_handle".to_owned(), Value::String(blob_handle));
+            }
+        }
+    }
+    val
+}
+
 fn attach_artifact_ui_parts(mut val: Value, actor_key: &str) -> Value {
     let Some(obj) = val.as_object_mut() else {
         return val;
@@ -2693,8 +2742,7 @@ fn attach_artifact_ui_parts(mut val: Value, actor_key: &str) -> Value {
         .get("current_version")
         .and_then(Value::as_u64)
         .unwrap_or(1);
-    let rel_path = source_path.unwrap_or_else(|| format!(".artifacts/{artifact_id}.json"));
-    let blob_handle = format!("ws/{actor_key}/{rel_path}");
+    let blob_handle = artifact_blob_handle(obj, actor_key);
 
     obj.insert("blob_handle".to_owned(), Value::String(blob_handle.clone()));
     obj.insert(

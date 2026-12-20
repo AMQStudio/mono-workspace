@@ -8,9 +8,7 @@
   const listEl = document.getElementById("list");
 
   function artifactHandle(art) {
-    if (art.blob_handle) return art.blob_handle;
-    if (art.source_path) return "ws/" + B.actorKey() + "/" + art.source_path;
-    return "ws/" + B.actorKey() + "/.artifacts/" + art.id + ".json";
+    return (art && art.blob_handle) || "";
   }
 
   function updateLabels() {
@@ -37,8 +35,9 @@
           type: "button",
           className: "primary",
           text: B.t("attach"),
+          disabled: !handle,
           onClick: function () {
-            B.insertRef({ label: label, kind: "artifact", value: handle });
+            if (handle) B.insertRef({ label: label, kind: "artifact", value: handle });
           }
         })
       ]);

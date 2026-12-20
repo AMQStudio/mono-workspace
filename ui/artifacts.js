@@ -15,9 +15,7 @@
   const detailEl = document.getElementById("detail");
 
   function artifactHandle(art) {
-    if (art.blob_handle) return art.blob_handle;
-    if (art.source_path) return "ws/" + B.actorKey() + "/" + art.source_path;
-    return "ws/" + B.actorKey() + "/.artifacts/" + art.id + ".json";
+    return (art && art.blob_handle) || "";
   }
 
   function updateLabels() {
@@ -50,12 +48,13 @@
       text: B.t("preview"),
       onClick: function () {
         const handle = artifactHandle(selected);
-        B.preview({
+        const preview = {
           name: selected.title || selected.id,
           mime: selected.mime_type || "text/plain",
-          streamUrl: B.blobUrl(handle),
           text: area.value
-        });
+        };
+        if (handle) preview.streamUrl = B.blobUrl(handle);
+        B.preview(preview);
       }
     });
     detailEl.appendChild(el("div", { className: "title", text: selected.title }));
@@ -106,8 +105,9 @@
           el("button", {
             type: "button",
             text: B.t("attach"),
+            disabled: !handle,
             onClick: function () {
-              B.insertRef({ label: label, kind: "artifact", value: handle });
+              if (handle) B.insertRef({ label: label, kind: "artifact", value: handle });
             }
           }),
           el("button", {
@@ -129,7 +129,10 @@
           el("button", {
             type: "button",
             text: B.t("download"),
-            onClick: function () { B.downloadHandle(handle, label); }
+            disabled: !handle,
+            onClick: function () {
+              if (handle) B.downloadHandle(handle, label);
+            }
           }),
           el("button", {
             type: "button",

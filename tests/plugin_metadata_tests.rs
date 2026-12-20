@@ -501,3 +501,28 @@ fn artifact_write_emits_ui_parts_and_blob_get_returns_mime() {
         .expect("blob/get resolves artifact/... handle");
     assert_eq!(art_mime, "text/markdown");
 }
+
+#[test]
+fn ui_js_does_not_build_ws_blob_handles_client_side() {
+    let ui_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+    let mut checked = 0usize;
+    for entry in std::fs::read_dir(&ui_dir).expect("read ui dir") {
+        let path = entry.expect("ui entry").path();
+        if path.extension().and_then(|s| s.to_str()) != Some("js") {
+            continue;
+        }
+        let content = std::fs::read_to_string(&path).expect("read js file");
+        assert!(
+            !content.contains("\"ws/\" +"),
+            "{} must not build ws/ blob handles client-side",
+            path.display()
+        );
+        assert!(
+            !content.contains("actorKey"),
+            "{} must not reference actorKey",
+            path.display()
+        );
+        checked += 1;
+    }
+    assert!(checked > 0, "expected at least one ui/*.js file");
+}

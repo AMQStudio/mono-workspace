@@ -14,10 +14,7 @@
     const name = part.name || title;
     const mime = part.mime || part.mime_type || "application/octet-stream";
     const version = part.version != null ? ("v" + part.version) : "";
-    const handle = part.blob_handle ||
-      (part.source_path ? ("ws/" + B.actorKey() + "/" + part.source_path) : "") ||
-      (part.path ? ("ws/" + B.actorKey() + "/" + part.path) : "") ||
-      (id ? ("ws/" + B.actorKey() + "/.artifacts/" + id + ".json") : "");
+    const handle = part.blob_handle || "";
     const streamUrl = handle ? B.blobUrl(handle) : undefined;
 
     const metaChildren = [

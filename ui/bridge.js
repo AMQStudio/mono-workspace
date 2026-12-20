@@ -209,16 +209,8 @@
   }
 
   function downloadHandle(handle, filename) {
-    const a = document.createElement("a");
-    a.href = blobUrl(handle);
-    if (filename) a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-  }
-
-  function actorKey() {
-    return ctx.soul_id || "default";
+    if (!handle) return;
+    postToHost({ type: "mono:download", handle: handle, name: filename || "" });
   }
 
   window.MonoBridge = {
@@ -234,7 +226,6 @@
     },
     blobUrl: blobUrl,
     downloadHandle: downloadHandle,
-    actorKey: actorKey,
     formatBytes: formatBytes,
     getContext: function () { return ctx; },
     onContext: function (cb) {

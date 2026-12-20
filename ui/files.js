@@ -119,9 +119,9 @@
       const isDir = entry.kind === "dir" || entry.is_dir === true;
       const isEditing = editingPath === relPath;
       const isConfirmingDelete = confirmDeletePath === relPath;
-      const handle = "ws/" + B.actorKey() + "/" + relPath;
+      const handle = entry.blob_handle || "";
       const actions = [];
-      if (!isDir) {
+      if (!isDir && handle) {
         actions.push(el("button", {
           type: "button",
           text: B.t("preview"),
