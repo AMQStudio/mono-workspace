@@ -349,6 +349,29 @@ fn ui_html_has_no_inline_scripts_or_styles() {
 }
 
 #[test]
+fn ui_js_has_no_modal_dialogs() {
+    let ui_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui");
+    let entries = std::fs::read_dir(&ui_dir).expect("read ui/");
+    let mut js_count = 0;
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("js") {
+            continue;
+        }
+        js_count += 1;
+        let js = std::fs::read_to_string(&path).expect("read js");
+        for forbidden in ["window.prompt(", "window.confirm(", "window.alert("] {
+            assert!(
+                !js.contains(forbidden),
+                "{} must not call {forbidden} (blocked in sandbox without allow-modals)",
+                path.display()
+            );
+        }
+    }
+    assert!(js_count >= 4, "expected at least 4 ui/*.js files");
+}
+
+#[test]
 fn session_deleted_exact_payload_matches_across_actor_dir() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let ws_root = tmp.path().join("ws");
