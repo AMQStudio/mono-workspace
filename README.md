@@ -15,6 +15,14 @@ Offline smoke (pure NDJSON on stdout): feed a `body/discover` JSON-RPC line on s
 
 Config: `--root <path>` overrides the configured workspace root; `--body-id`, `--place` overrides available. PDF is toggled by `pdf_enabled` in `workspace.toml`; its settings live in the `[pdf]` section. Localized display copy lives in `plugin-metadata.json` (en + id). License: Apache-2.0.
 
+## Background receipts
+
+A long command can return a running job before it exits. The receipt and the
+`bg_job_completed` event carry the same `job_id` and `origin_action_id`.
+The latter comes from the Waist-2 dispatch envelope. Match both within the
+originating actor and place. Promotion leaves the task open until completion
+and output verification. Short synchronous commands emit no background wake.
+
 ## Extension API manifest & UI bundle
 
 `mono.plugin.toml` declares `activation_events = ["on_startup"]`, capability metadata (`kind`, `spill`, `label`) for all 30 capabilities, event observation (`session.deleted`), and static UI contributions under `ui/`:

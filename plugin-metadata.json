@@ -429,6 +429,14 @@
       "activity_label_i18n": { "en": "Reading PDF pages", "id": "Membaca halaman PDF" },
       "completed_label_i18n": { "en": "Read PDF pages", "id": "Membaca halaman PDF" }
     },
+    "artifact.list": {
+      "activity_label_i18n": { "en": "Listing artifacts", "id": "Melihat artefak" },
+      "completed_label_i18n": { "en": "Listed artifacts", "id": "Melihat artefak" }
+    },
+    "artifact.get": {
+      "activity_label_i18n": { "en": "Reading artifact", "id": "Membaca artefak" },
+      "completed_label_i18n": { "en": "Read artifact", "id": "Membaca artefak" }
+    },
     "artifact.write": {
       "activity_label_i18n": { "en": "Saving artifact", "id": "Menyimpan artefak" },
       "completed_label_i18n": { "en": "Saved artifact", "id": "Menyimpan artefak" }
