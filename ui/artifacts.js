@@ -53,7 +53,7 @@
           mime: selected.mime_type || "text/plain",
           text: area.value
         };
-        if (handle) preview.streamUrl = B.blobUrl(handle);
+        if (handle) preview.handle = handle;
         B.preview(preview);
       }
     });
