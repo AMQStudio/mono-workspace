@@ -72,6 +72,8 @@ const DEFAULT_GLOB_LIMIT: usize = 200;
 const MAX_GLOB_LIMIT: usize = 1000;
 const SAFE_PATH_ENV: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const RUNTIME_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a command gets to clean up between the polite and the forced signal.
+const TERMINATION_GRACE: Duration = Duration::from_millis(100);
 
 /// Runtime tool discovered on the effective `PATH` during plugin startup.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -124,6 +126,13 @@ impl WorkspaceBody {
             blob_resolver: None,
             bg_jobs: Arc::new(bg::BgJobManager::default()),
         }
+    }
+
+    /// Returns a function that cancels a running action from another thread, so a cancel takes
+    /// effect while the body is still busy with that action.
+    pub fn action_canceller(&self) -> impl Fn(&str) + Send + 'static {
+        let jobs = Arc::clone(&self.bg_jobs);
+        move |action_id| jobs.cancel_action(action_id)
     }
 
     /// Terminates any running background commands owned by this workspace body.
@@ -1587,12 +1596,12 @@ impl WorkspaceBody {
             .map(|a| a.as_str().to_owned())
             .collect();
         let rel_cwd = run_cwd.display().to_string();
+        let origin_action_id = payload
+            .get("_origin_action_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let spawned = self.bg_jobs.spawn(bg::BgSpawnSpec {
-            origin_action_id: payload
-                .get("_origin_action_id")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
+            origin_action_id: origin_action_id.to_owned(),
             actor_key,
             command: &command,
             rel_cwd: &rel_cwd,
@@ -1606,7 +1615,7 @@ impl WorkspaceBody {
             soul_id: soul_id.clone(),
             session_place: session_place.clone(),
             audience: audience_ids,
-            notify_on_finish: bg,
+            background: bg,
         })?;
         let job_id = spawned
             .get("job_id")
@@ -1622,6 +1631,9 @@ impl WorkspaceBody {
             &job_id,
             Duration::from_secs(auto_bg_secs),
         )?;
+        if self.bg_jobs.is_cancelled(origin_action_id) {
+            return Err(OpError::cancelled());
+        }
         if snapshot
             .get("running")
             .and_then(Value::as_bool)
@@ -2563,6 +2575,14 @@ impl BodyHandler for WorkspaceBody {
 
     fn cancel(&mut self, params: ActionCancelParams) -> Result<ActionCancelResult, Waist2Error> {
         self.held_actions.remove(&params.action_id);
+        let action_id = params.action_id.as_str();
+        self.bg_jobs.cancel_action(action_id);
+        if self.bg_jobs.finish_cancel(action_id) {
+            return Ok(ActionCancelResult {
+                cancelled: false,
+                receipt: None,
+            });
+        }
         let receipt = make_terminal_receipt(
             params.action_id,
             CapabilityId::new("workspace.run"),
@@ -2619,6 +2639,10 @@ impl OpError {
             detail: detail.into(),
             refused: false,
         }
+    }
+
+    pub(crate) fn cancelled() -> Self {
+        Self::failed("canceled_by_core", "the command was cancelled")
     }
 
     pub(crate) fn refused(reason_code: &'static str, detail: impl Into<String>) -> Self {
@@ -3119,32 +3143,31 @@ fn format_concise_runtime_summary(runtimes: &[DetectedRuntime]) -> String {
         .join(", ")
 }
 
+/// Ends every process in the child's group: a polite signal first, then a forced one for
+/// whatever is left, even when the shell itself is already gone.
 fn terminate_child_process_group(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
-        let pid = child.id().to_string();
-        let _ = Command::new("sh")
-            .args(["-c", "kill -TERM -\"$1\" 2>/dev/null || true", "_", &pid])
-            .env_clear()
-            .env("PATH", SAFE_PATH_ENV)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        thread::sleep(Duration::from_millis(25));
-        if matches!(child.try_wait(), Ok(None)) {
-            let _ = Command::new("sh")
-                .args(["-c", "kill -KILL -\"$1\" 2>/dev/null || true", "_", &pid])
-                .env_clear()
-                .env("PATH", SAFE_PATH_ENV)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
+        // The child is not reaped before the last signal, so its group id cannot be reused.
+        signal_process_group(child.id(), "-TERM");
+        thread::sleep(TERMINATION_GRACE);
+        signal_process_group(child.id(), "-KILL");
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[cfg(unix)]
+fn signal_process_group(pgid: u32, signal: &str) {
+    let _ = Command::new("sh")
+        .args(["-c", "kill \"$1\" -\"$2\" 2>/dev/null || true", "_", signal])
+        .arg(pgid.to_string())
+        .env_clear()
+        .env("PATH", SAFE_PATH_ENV)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 fn spawn_capped_reader<R: Read + Send + 'static>(

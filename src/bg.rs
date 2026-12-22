@@ -5,7 +5,7 @@
 //! streams, tracks per-actor ownership and exit state, and cleanly terminates process groups on
 //! timeout, explicit `workspace.bg_kill`, or `WorkspaceBody` drop/shutdown.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -50,6 +50,9 @@ struct BgJobEntry {
     /// Audience actor ids captured from the originating action (percept audience).
     audience: Vec<String>,
     started_at: Instant,
+    /// The caller asked for a background job, so it outlives a cancelled turn. A command that
+    /// only moved to the background because it was slow does not.
+    asked_for_background: bool,
     /// Whether finishing this job should emit a `bg_job_completed` percept via the
     /// completion hook (`bg: true` jobs and 10s-promoted jobs only).
     notify_on_finish: std::sync::atomic::AtomicBool,
@@ -57,6 +60,21 @@ struct BgJobEntry {
     stdout: Arc<Mutex<Vec<u8>>>,
     stderr: Arc<Mutex<Vec<u8>>>,
     kill_tx: Mutex<Option<mpsc::Sender<()>>>,
+}
+
+impl BgJobEntry {
+    fn is_running(&self) -> bool {
+        self.lifecycle.lock().is_ok_and(|st| st.status == "running")
+    }
+
+    /// Tells the job's own thread to end the process group. Returns at once.
+    fn request_kill(&self) {
+        if let Ok(mut slot) = self.kill_tx.lock()
+            && let Some(tx) = slot.take()
+        {
+            let _ = tx.send(());
+        }
+    }
 }
 
 #[derive(Default)]
@@ -76,6 +94,9 @@ pub(crate) struct BgJobManager {
     /// Invoked with a `bg_job_completed` payload when a notified job finishes.
     /// Wired by the stdio binary to a Waist-2 `percept/emit` sender; unset in tests.
     completion_hook: Mutex<Option<CompletionHook>>,
+    /// Actions cancelled while their request was waiting or running. The entry goes away when
+    /// the body answers the `action/cancel` request, which it reads after the action's own.
+    cancelled_actions: Mutex<HashSet<String>>,
 }
 
 /// Parameters required to launch a background command inside the actor sandbox.
@@ -94,7 +115,8 @@ pub(crate) struct BgSpawnSpec<'a> {
     pub(crate) soul_id: String,
     pub(crate) session_place: String,
     pub(crate) audience: Vec<String>,
-    pub(crate) notify_on_finish: bool,
+    /// The caller asked for a background job.
+    pub(crate) background: bool,
 }
 
 impl BgJobManager {
@@ -108,6 +130,51 @@ impl BgJobManager {
 
     fn completion_hook(&self) -> Option<CompletionHook> {
         self.completion_hook.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Ends the command `action_id` started, unless the caller asked for a background job, and
+    /// keeps the action from starting one later. Safe to call from another thread while the
+    /// action runs; returns without waiting for the processes to end.
+    pub(crate) fn cancel_action(&self, action_id: &str) {
+        if let Ok(mut cancelled) = self.cancelled_actions.lock() {
+            cancelled.insert(action_id.to_owned());
+        }
+        for job in self.running_jobs_of(action_id) {
+            if !job.asked_for_background {
+                job.notify_on_finish.store(false, Ordering::SeqCst);
+                job.request_kill();
+            }
+        }
+    }
+
+    pub(crate) fn is_cancelled(&self, action_id: &str) -> bool {
+        self.cancelled_actions
+            .lock()
+            .is_ok_and(|cancelled| cancelled.contains(action_id))
+    }
+
+    /// Closes the cancel of `action_id`. Returns `true` when a background job it was asked to
+    /// start is still running.
+    pub(crate) fn finish_cancel(&self, action_id: &str) -> bool {
+        if let Ok(mut cancelled) = self.cancelled_actions.lock() {
+            cancelled.remove(action_id);
+        }
+        self.running_jobs_of(action_id)
+            .iter()
+            .any(|job| job.asked_for_background)
+    }
+
+    fn running_jobs_of(&self, action_id: &str) -> Vec<Arc<BgJobEntry>> {
+        self.registry.lock().map_or_else(
+            |_| Vec::new(),
+            |reg| {
+                reg.jobs
+                    .values()
+                    .filter(|job| job.origin_action_id == action_id && job.is_running())
+                    .cloned()
+                    .collect()
+            },
+        )
     }
 
     /// Waits up to `wait` for `job_id` to leave the `running` state, then returns its
@@ -167,8 +234,11 @@ impl BgJobManager {
             soul_id,
             session_place,
             audience,
-            notify_on_finish,
+            background,
         } = spec;
+        if self.is_cancelled(&origin_action_id) {
+            return Err(OpError::cancelled());
+        }
         {
             let reg = self
                 .registry
@@ -267,7 +337,8 @@ impl BgJobManager {
             session_place: session_place.clone(),
             audience: audience.clone(),
             started_at: Instant::now(),
-            notify_on_finish: std::sync::atomic::AtomicBool::new(notify_on_finish),
+            asked_for_background: background,
+            notify_on_finish: std::sync::atomic::AtomicBool::new(background),
             lifecycle: Arc::clone(&lifecycle),
             stdout: Arc::clone(&stdout_buf),
             stderr: Arc::clone(&stderr_buf),
@@ -283,6 +354,10 @@ impl BgJobManager {
             reg.order.push_back(job_id.clone());
             reg.jobs.insert(job_id.clone(), Arc::clone(&entry));
             prune_finished_jobs(&mut reg);
+        }
+        // A cancel that arrived while the command was starting found no job to end.
+        if !background && self.is_cancelled(&origin_action_id) {
+            entry.request_kill();
         }
 
         thread::spawn(move || {
@@ -458,11 +533,7 @@ impl BgJobManager {
                 OpError::failed("ERR_INVALID_ARGS", "missing or empty string field 'job_id'")
             })?;
         let job = self.lookup_actor_job(actor_key, id)?;
-        if let Ok(mut slot) = job.kill_tx.lock()
-            && let Some(tx) = slot.take()
-        {
-            let _ = tx.send(());
-        }
+        job.request_kill();
         let deadline = Instant::now() + Duration::from_millis(300);
         while Instant::now() < deadline {
             let still_running = job
@@ -487,11 +558,7 @@ impl BgJobManager {
             Err(_) => return,
         };
         for job in &jobs {
-            if let Ok(mut slot) = job.kill_tx.lock()
-                && let Some(tx) = slot.take()
-            {
-                let _ = tx.send(());
-            }
+            job.request_kill();
         }
         let deadline = Instant::now() + Duration::from_millis(300);
         while Instant::now() < deadline {
