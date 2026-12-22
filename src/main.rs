@@ -16,7 +16,8 @@ use std::thread;
 use monoharness_body_kit::PersistentBodyRuntime;
 use monoharness_body_sdk::{
     ActorId, Audience, BlobGetResult, BlobPutResult, BodyId, InboundFrame, OpaquePayload,
-    OutboundBuilder, PlaceId, RpcId, Time, Waist2Response, parse_inbound_line, verify_blob_get,
+    OutboundBuilder, PlaceId, RpcId, Time, Waist2Method, Waist2Response, parse_inbound_line,
+    verify_blob_get,
 };
 use plugin_workspace::{
     PdfBlobResolver, WorkspaceBody, WorkspaceConfig, WorkspacePdfBody, resolve_state_dir_from_env,
@@ -338,6 +339,7 @@ fn main() {
             }
         }));
     }
+    let cancel_running_action = workspace.action_canceller();
     let mut body = WorkspacePdfBody::from_workspace(workspace, pdf_config, pdf_enabled, state_dir)
         .with_blob_resolver(bridge);
     let mut runtime = PersistentBodyRuntime::new(resolve_state_dir_from_env());
@@ -368,7 +370,16 @@ fn main() {
                                 }
                             }
                         }
-                        _ => {
+                        frame => {
+                            // The main loop is busy while a command runs, so the cancel takes
+                            // effect here; the loop answers the request in its turn.
+                            if let Ok(InboundFrame::Request(req)) = &frame
+                                && req.method == Waist2Method::ActionCancel
+                                && let Some(id) =
+                                    req.params.get("action_id").and_then(Value::as_str)
+                            {
+                                cancel_running_action(id);
+                            }
                             if req_tx.send(trimmed.to_owned()).is_err() {
                                 break;
                             }

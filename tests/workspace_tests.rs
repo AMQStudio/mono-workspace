@@ -9,7 +9,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use monoharness_body_kit::PersistentBodyRuntime;
 use monoharness_body_sdk::{
-    ActionExecuteParams, ActionExecuteResult, ActionId, ActorId, Audience, BlobGetParams,
+    ActionCancelParams, ActionExecuteParams, ActionExecuteResult, ActionId, ActorId, Audience, BlobGetParams,
     BodyDiscoverParams, BodyHandler, CapabilityId, OpaquePayload, PlaceId, ReceiptOutcome,
     Waist2ErrorCode, Waist2Headers,
 };
@@ -2742,4 +2742,124 @@ fn server_returns_resolvable_blob_handles_for_list_dir_and_artifacts() {
         })
         .expect("handle_blob_get resolves artifact.get blob_handle");
     assert!(get_blob.byte_len > 0);
+}
+
+/// Lines a test command has written so far.
+fn line_count(path: &std::path::Path) -> usize {
+    std::fs::read_to_string(path).map_or(0, |text| text.lines().count())
+}
+
+fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+    for _ in 0..300 {
+        if ready() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    panic!("timed out waiting until {what}");
+}
+
+/// Fails when `path` still grows once the processes had time to end.
+fn assert_stops_growing(path: &std::path::Path) {
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let before = line_count(path);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(line_count(path), before, "the command is still running");
+}
+
+fn cancel_params(action_id: &str) -> ActionCancelParams {
+    ActionCancelParams {
+        headers: Waist2Headers::new(format!("cancel-{action_id}")),
+        action_id: ActionId::new(action_id),
+        reason: Some("turn_cancelled".to_owned()),
+    }
+}
+
+const TICK: &str = "while :; do echo tick >> ticks.log; sleep 0.05; done";
+
+#[test]
+fn cancel_from_another_thread_ends_a_running_command_and_its_children() {
+    // The shell exits on the polite signal; its child ignores it.
+    for (case, command) in [
+        ("plain", format!("({TICK}) & wait")),
+        ("stubborn-child", format!("(trap '' TERM; {TICK}) & wait")),
+        ("stubborn", format!("trap '' TERM; (trap '' TERM; {TICK}) & wait; wait")),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let mut body = WorkspaceBody::with_config(WorkspaceConfig::default())
+            .with_workspace_root(tmp.path());
+        let cancel = body.action_canceller();
+        let ticks = tmp.path().join("alice").join("ticks.log");
+        let watched = ticks.clone();
+        let started = std::time::Instant::now();
+        let canceller = std::thread::spawn(move || {
+            wait_until("the command runs", || line_count(&watched) > 2);
+            cancel("act-1");
+        });
+        let result = exec_cap(&mut body, "act-1", "workspace.run", "alice", json!({ "command": command }));
+        canceller.join().unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(8),
+            "{case}: the action returned only after {:?}",
+            started.elapsed()
+        );
+        let receipt = result.receipt.expect("receipt");
+        assert_eq!(receipt.outcome, ReceiptOutcome::Failed, "{case}");
+        assert_eq!(receipt.reason_code.as_deref(), Some("canceled_by_core"), "{case}");
+        assert_stops_growing(&ticks);
+        assert!(body.cancel(cancel_params("act-1")).unwrap().cancelled, "{case}");
+    }
+}
+
+#[test]
+fn cancel_ends_a_promoted_command_and_spares_a_requested_background_job() {
+    let tmp = TempDir::new().unwrap();
+    let mut body =
+        WorkspaceBody::with_config(WorkspaceConfig::default()).with_workspace_root(tmp.path());
+    let ticks = |actor: &str| tmp.path().join(actor).join("ticks.log");
+
+    let promoted = exec_cap(
+        &mut body,
+        "act-slow",
+        "workspace.run",
+        "alice",
+        json!({ "command": TICK, "auto_bg_secs": 1 }),
+    );
+    assert_eq!(parse_detail(&promoted)["promoted_to_bg"], true);
+    exec_cap(
+        &mut body,
+        "act-job",
+        "workspace.run",
+        "bob",
+        json!({ "command": TICK, "bg": true }),
+    );
+    wait_until("the job runs", || line_count(&ticks("bob")) > 2);
+
+    assert!(body.cancel(cancel_params("act-slow")).unwrap().cancelled);
+    assert_stops_growing(&ticks("alice"));
+
+    let spared = body.cancel(cancel_params("act-job")).unwrap();
+    assert!(!spared.cancelled);
+    assert!(spared.receipt.is_none());
+    let before = line_count(&ticks("bob"));
+    wait_until("the job goes on", || line_count(&ticks("bob")) > before);
+    body.shutdown_bg_jobs();
+}
+
+#[test]
+fn cancel_that_arrives_before_the_action_keeps_the_command_from_starting() {
+    let tmp = TempDir::new().unwrap();
+    let mut body =
+        WorkspaceBody::with_config(WorkspaceConfig::default()).with_workspace_root(tmp.path());
+    body.action_canceller()("act-queued");
+    let result = exec_cap(
+        &mut body,
+        "act-queued",
+        "workspace.run",
+        "alice",
+        json!({ "command": "touch started", "bg": true }),
+    );
+    let receipt = result.receipt.expect("receipt");
+    assert_eq!(receipt.reason_code.as_deref(), Some("canceled_by_core"));
+    assert!(!tmp.path().join("alice").join("started").exists());
 }
