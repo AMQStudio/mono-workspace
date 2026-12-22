@@ -129,7 +129,7 @@
             B.preview({
               name: name,
               mime: entry.mime || "application/octet-stream",
-              streamUrl: B.blobUrl(handle)
+              handle: handle
             });
           }
         }));

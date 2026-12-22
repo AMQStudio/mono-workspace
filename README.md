@@ -31,5 +31,5 @@ and output verification. Short synchronous commands emit no background wake.
 - `message_parts`: `artifact` (`ui/artifact-card.html`, namespaced by the host as `plugin:workspace/artifact`)
 - `composer_actions`: `attach_artifact` (`ui/attach-artifact.html`)
 
-The UI runs inside a sandboxed iframe (`allow-scripts`, no same-origin) and communicates with the host only via `postMessage` (`mono:invoke` / `mono:invoke_result`, `mono:context`, `mono:event`, `mono:open_panel`, `mono:insert_ref`, `mono:preview`), verifying `event.source === window.parent` on every inbound message. Downloads use `GET /api/plugins/workspace/blob/{handle}`, served by the inbound Waist-2 `blob/get` method (`ws/<actor>/<rel_path>` and `artifact/<actor>/<id>`).
+The UI runs inside a sandboxed iframe (`allow-scripts`, no same-origin) and communicates with the host only via `postMessage` (`mono:invoke` / `mono:invoke_result`, `mono:context`, `mono:event`, `mono:open_panel`, `mono:insert_ref`, `mono:preview` with a blob `handle`), verifying `event.source === window.parent` on every inbound message. Previews and downloads send only the blob handle; the host fetches `GET /api/plugins/workspace/blob/{handle}`, served by the inbound Waist-2 `blob/get` method (`ws/<actor>/<rel_path>` and `artifact/<actor>/<id>`).
 

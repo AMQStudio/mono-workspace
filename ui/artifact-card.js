@@ -15,7 +15,6 @@
     const mime = part.mime || part.mime_type || "application/octet-stream";
     const version = part.version != null ? ("v" + part.version) : "";
     const handle = part.blob_handle || "";
-    const streamUrl = handle ? B.blobUrl(handle) : undefined;
 
     const metaChildren = [
       el("span", { className: "badge", text: mime })
@@ -30,7 +29,7 @@
         text: B.t("preview"),
         onClick: function () {
           const preview = { name: name, mime: mime };
-          if (streamUrl) preview.streamUrl = streamUrl;
+          if (handle) preview.handle = handle;
           if (typeof part.text === "string") preview.text = part.text;
           B.preview(preview);
         }

@@ -204,10 +204,6 @@
     return (n / (1024 * 1024)).toFixed(1) + " MB";
   }
 
-  function blobUrl(handle) {
-    return "/api/plugins/workspace/blob/" + encodeURIComponent(handle);
-  }
-
   function downloadHandle(handle, filename) {
     if (!handle) return;
     postToHost({ type: "mono:download", handle: handle, name: filename || "" });
@@ -224,7 +220,6 @@
     preview: function (preview) {
       postToHost({ type: "mono:preview", preview: preview });
     },
-    blobUrl: blobUrl,
     downloadHandle: downloadHandle,
     formatBytes: formatBytes,
     getContext: function () { return ctx; },
